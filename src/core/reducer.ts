@@ -462,14 +462,19 @@ export function createTimerReducer(deps: ReducerDeps) {
 
         //  Only a run in progress can carry a mark; an idle state has nothing to attach to
         if (state.manual.status === MANUAL_STATUS.IDLE) return state;
-        const { atSeconds, atTime, label } = action.payload;
+        const { atSeconds, atMs, atTime, label } = action.payload;
         return {
           ...state,
           manual: {
             ...state.manual,
             flags: [
               ...state.manual.flags,
-              { atSeconds: Math.max(0, Math.round(atSeconds)), atTime, label },
+              {
+                atSeconds: Math.max(0, Math.round(atSeconds)),
+                ...(typeof atMs === 'number' && Number.isFinite(atMs) ? { atMs: Math.max(0, Math.round(atMs)) } : {}),
+                atTime,
+                label,
+              },
             ],
           },
         };
@@ -530,7 +535,8 @@ export function createTimerReducer(deps: ReducerDeps) {
         if (state.countdown.status !== MANUAL_STATUS.IDLE) return state;
         const { startTimestamp, startedAt, pausedMs, pauses, flags, plan } = action.payload;
         const skippedSeconds = typeof action.payload.skippedSeconds === 'number'
-          ? Math.max(0, Math.round(action.payload.skippedSeconds)) : 0;
+          && Number.isFinite(action.payload.skippedSeconds)
+          ? Math.max(0, action.payload.skippedSeconds) : 0;
         if (plan.phases.length === 0) return state;
         return {
           ...state,
@@ -612,7 +618,7 @@ export function createTimerReducer(deps: ReducerDeps) {
 
       case ActionTypes.COUNTDOWN_FLAG: {
         if (state.countdown.status === MANUAL_STATUS.IDLE) return state;
-        const { atSeconds, atTime, label, phase } = action.payload;
+        const { atSeconds, atMs, atTime, label, phase } = action.payload;
         return {
           ...state,
           countdown: {
@@ -621,6 +627,7 @@ export function createTimerReducer(deps: ReducerDeps) {
               ...state.countdown.flags,
               {
                 atSeconds: Math.max(0, Math.round(atSeconds)),
+                ...(typeof atMs === 'number' && Number.isFinite(atMs) ? { atMs: Math.max(0, Math.round(atMs)) } : {}),
                 atTime,
                 label,
                 phase: Math.max(1, Math.round(phase)),

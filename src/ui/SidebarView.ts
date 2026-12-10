@@ -1,3 +1,4 @@
+import { bindPhaseReorder } from './phaseReorder';
 import { chooseFileInterval } from './recordEditActions';
 import { draftForSession, draftForVisit, editsOf, type RecordEditDraft } from '../core/recordEditing';
 import { buildVisits, type TargetVisit } from '../core/activityVisits';
@@ -61,7 +62,7 @@ import {
   shiftDay,
 } from '../core/manualTimeline';
 import {
-  selectCountdownElapsedSeconds,
+  selectCountdownEffectiveSeconds,
   selectLiveSessionState,
   selectManualElapsedMs,
   selectManualElapsedSeconds,
@@ -120,12 +121,15 @@ import type { CountdownTimerService } from '../services/CountdownTimerService';
 import type { LiveTimerEntry } from '../data/liveTimerSnapshot';
 import {
   buildCountdownPlan,
+  computeCountdownFlowState,
+  computePhaseColumnSpans,
   countdownConfigFrom,
   locatePhase,
   modeLabelKey,
   normalizeMode,
   phaseLabelKey,
   planTotalSeconds,
+  type CountdownFlowState,
   type CountdownPosition,
 } from '../core/countdown';
 import type { CountdownPlan, CountdownSession } from '../core/types';
@@ -280,6 +284,17 @@ export class ActivitySidebarView extends ItemView {
    * a click is a state. Stored separately so a re-render remembers the pin.
    */
   private manualFocusTablePinned = false;
+
+  /**
+   * 倒计时的专注视图 / the countdown timer's focus view.
+   *
+   * 与正计时共享同一套全屏覆盖交互：大圆环、控制行与可悬停/常驻的本轮标记表。
+   * Shares the same full-view overlay as the count-up timer: big ring, controls, and hover/pinned mark table.
+   */
+  private countdownFocus = false;
+
+  /** 倒计时专注视图的标记表是否常显示 / whether the countdown focus mark table is pinned open. */
+  private countdownFocusTablePinned = false;
 
   /**
    * 区间选择 / range selection.
@@ -777,6 +792,7 @@ export class ActivitySidebarView extends ItemView {
       String(this.manualExpanded),
       String(this.countdownExpanded),
       String(this.manualFocus),
+      String(this.countdownFocus),
 
       //  The calendar's open state shapes the DOM; without it turning pages would not redraw
       String(this.calendarOpen),
@@ -817,6 +833,15 @@ export class ActivitySidebarView extends ItemView {
       //  A re-render rebuilds the whole tree and resets the scroll — which is why picking a date jumped
       //  back to the first row. It is remembered and put back.
       const scrollTop = root.scrollTop;
+      // 保存内部滚动容器 / Preserve nested scroll containers.
+      const savedScroll = Array.from(root.querySelectorAll<HTMLElement>('*')).filter(el => el.scrollTop > 0).map(el => ({ cls: el.className, top: el.scrollTop }));
+      const restoreScroll = (): void => {
+        root.scrollTop = scrollTop;
+        for (const saved of savedScroll) {
+          const el = Array.from(root.querySelectorAll<HTMLElement>('*')).find(node => node.className === saved.cls);
+          if (el) el.scrollTop = saved.top;
+        }
+      };
 
       //  The previous calendar listeners must come off before the DOM is torn down, or every
       //  re-render adds another pair holding already-detached nodes. The name ticker goes the same
@@ -825,8 +850,9 @@ export class ActivitySidebarView extends ItemView {
       this.nameTicker?.destroy();
       this.nameTicker = null;
       this.placeOverviewDetail = null;
-      //  离开倒计时面板时释放流程图的尺寸监听 / release the flow diagram when leaving its panel
-      if (this.panel !== 'countdown') {
+      //  离开倒计时面板或进入倒计时专注视图时释放流程图的尺寸监听
+      //  Release the flow diagram when leaving the countdown panel or entering its focus overlay
+      if (this.panel !== 'countdown' || this.countdownFocus) {
         this.countdownFlow?.mounted?.destroy();
         this.countdownFlow = null;
       }
@@ -858,6 +884,14 @@ export class ActivitySidebarView extends ItemView {
       if (this.panel === 'manual' && this.manualFocus) {
         this.renderManualFocus(root);
         this.updateLiveNumbers();
+        restoreScroll();
+        return;
+      }
+
+      if (this.panel === 'countdown' && this.countdownFocus && this.deps.settings().countdownTimerEnabled) {
+        this.renderCountdownFocus(root);
+        this.updateLiveNumbers();
+        restoreScroll();
         return;
       }
 
@@ -900,6 +934,10 @@ export class ActivitySidebarView extends ItemView {
       if (value === 'document' || value === 'manual' || value === 'countdown' || value === 'overview') this.setPanel(value);
     }).selectEl.setAttribute('aria-label', t('viewSelect'));
     const bar = head.createDiv({ cls: 'rtt-panel-tabs' });
+    bar.dataset.labels = this.deps.settings().panelLabelMode;
+    let holdTimer: ReturnType<typeof setTimeout> | undefined;
+    bar.addEventListener('pointerdown', () => { holdTimer = setTimeout(() => bar.addClass('is-held'), 500); });
+    for (const event of ['pointerup', 'pointercancel', 'pointerleave']) bar.addEventListener(event, () => { clearTimeout(holdTimer); bar.removeClass('is-held'); });
     bar.setAttribute('role', 'tablist');
 
     const addTab = (panel: Panel, icon: string, label: string): void => {
@@ -907,6 +945,7 @@ export class ActivitySidebarView extends ItemView {
       const btn = bar.createEl('button', {
         cls: active ? 'rtt-panel-tab is-active' : 'rtt-panel-tab',
       });
+      btn.setAttribute('aria-label', label);
       btn.setAttribute('role', 'tab');
       btn.setAttribute('aria-selected', String(active));
       setIcon(btn.createSpan({ cls: 'rtt-panel-tab-icon' }), icon);
@@ -1859,20 +1898,32 @@ export class ActivitySidebarView extends ItemView {
    *
    * 一整块覆盖视图：中间大圆环，圆环下面是操作按钮，右侧是标记表。表格的显示由一个按钮控制 ——
    * 悬停偷看（离开就收），点击切换常显示。触屏没有悬停，所以点击那条路必须自己就够用。
+   * 正计时与倒计时共用同一套容器模板。
    *
    * One overlay: the big ring centred, its buttons underneath, the mark table on the right. The table
    * is controlled by one button — hovering peeks it (and leaving folds it away), clicking toggles
    * whether it stays. A touch screen has no hover, so the click path has to stand on its own.
+   * Shared by both the count-up and countdown timers.
    */
-  private renderManualFocus(root: HTMLElement): void {
+  private renderFocusOverlay(
+    root: HTMLElement,
+    options: {
+      pinned: boolean;
+      setPinned: (next: boolean) => void;
+      renderRing: (main: HTMLElement) => void;
+      renderButtons: (bar: HTMLElement) => void;
+      renderFlagTable: (side: HTMLElement) => void;
+    },
+  ): void {
+    let pinned = options.pinned;
     const overlay = root.createDiv({ cls: 'rtt-focus-overlay' });
-    if (this.manualFocusTablePinned) overlay.addClass('is-pinned');
+    if (pinned) overlay.addClass('is-pinned');
 
     const main = overlay.createDiv({ cls: 'rtt-focus-main' });
-    this.renderStopwatch(main);
+    options.renderRing(main);
 
     const bar = main.createDiv({ cls: 'rtt-timeline-nav' });
-    this.renderManualButtons(bar);
+    options.renderButtons(bar);
 
     //  表格开关：浮在右下角 —— 它管的是"看什么"，不是计时动作，所以不占按钮那一行。
     //  The table control floats in the bottom-right corner: it decides what is shown, not what is
@@ -1883,16 +1934,17 @@ export class ActivitySidebarView extends ItemView {
       'flag',
       t('manualFocusTable'),
       () => {
-        this.manualFocusTablePinned = !this.manualFocusTablePinned;
-        overlay.toggleClass('is-pinned', this.manualFocusTablePinned);
-        tableBtn.setAttribute('aria-pressed', String(this.manualFocusTablePinned));
+        pinned = !pinned;
+        options.setPinned(pinned);
+        overlay.toggleClass('is-pinned', pinned);
+        tableBtn.setAttribute('aria-pressed', String(pinned));
       },
 
       //  不要 ghost：这枚按钮要带强调色圆底，ghost 会把底色和颜色一起抹平
       //  Not ghost: this one carries an accent circle, and ghost would flatten both its fill and colour
       {},
     );
-    tableBtn.setAttribute('aria-pressed', String(this.manualFocusTablePinned));
+    tableBtn.setAttribute('aria-pressed', String(pinned));
 
     //  悬停偷看：只动类，不重绘 —— 表格的位置与内容都不用重建
     //  Hover peeks: a class only, never a re-render — neither the table's place nor its content changes.
@@ -1900,7 +1952,51 @@ export class ActivitySidebarView extends ItemView {
     tableBtn.addEventListener('mouseleave', () => overlay.removeClass('is-peek'));
 
     const side = overlay.createDiv({ cls: 'rtt-focus-side' });
-    this.renderManualFlagTable(side);
+    options.renderFlagTable(side);
+  }
+
+  private renderManualFocus(root: HTMLElement): void {
+    this.renderFocusOverlay(root, {
+      pinned: this.manualFocusTablePinned,
+      setPinned: (next) => { this.manualFocusTablePinned = next; },
+      renderRing: (main) => this.renderStopwatch(main),
+      renderButtons: (bar) => this.renderManualButtons(bar),
+      renderFlagTable: (side) => this.renderManualFlagTable(side),
+    });
+  }
+
+  private renderCountdownFocus(root: HTMLElement): void {
+    //  空闲时圆环仍需预览当前方案总时长 / idle ring still previews the configured plan total
+    this.countdownPreview = buildCountdownPlan(countdownConfigFrom(this.deps.settings()));
+    this.renderFocusOverlay(root, {
+      pinned: this.countdownFocusTablePinned,
+      setPinned: (next) => { this.countdownFocusTablePinned = next; },
+      renderRing: (main) => {
+        if (this.deps.settings().countdownFocusFlow) this.renderCountdownPlan(main);
+        this.renderCountdownRing(main);
+      },
+      renderButtons: (bar) => this.renderCountdownButtons(bar),
+      renderFlagTable: (side) => this.renderCountdownFlagTable(side),
+    });
+  }
+
+  /** 倒计时专注视图里的本轮标记表 / this countdown run's marks table inside the focus overlay. */
+  private renderCountdownFlagTable(root: HTMLElement): void {
+    const flags = this.deps.store.getState().countdown.flags;
+
+    renderSectionHeading(root, 'flag', t('manualFlagsTitle'));
+
+    if (flags.length === 0) {
+      root.createDiv({ cls: 'rtt-list-empty', text: t('manualNoFlags') });
+      return;
+    }
+
+    renderManualFlagsTable(
+      root,
+      flags,
+      index => { if (this.deps.countdown.removeFlag(index)) this.render(); },
+      (index, label) => { if (this.deps.countdown.renameFlag(index, label)) this.render(); },
+    );
   }
 
   /**
@@ -1956,7 +2052,7 @@ export class ActivitySidebarView extends ItemView {
       cls: 'rtt-stopwatch-time',
       text: formatDurationWithSeconds(0),
     });
-    renderHint(parent, t('manualRingHint'));
+    parent.createDiv({ cls: 'rtt-timer-caption', text: t('manualRingHint') });
   }
 
   /** the marks placed during this run. */
@@ -2043,6 +2139,7 @@ export class ActivitySidebarView extends ItemView {
     this.renderCountdownStats(left);
     this.renderCountdownToggles(left);
     this.renderCountdownPlan(right);
+    this.renderCountdownHeatmap(right);
     this.renderCountdownList(right);
   }
 
@@ -2052,14 +2149,15 @@ export class ActivitySidebarView extends ItemView {
   /** 方案流程图 / the plan's flow diagram. */
   private countdownFlow: {
     container: HTMLElement;
+    chart: HTMLElement;
+    progress: HTMLElement;
     mounted: PeleMounted | null;
     source: string;
-    phase: number | null;
-    /** 生成图表时的分钟刻度：运行中每分钟重画一次，起点才一直是「现在」 */
-    minute: number;
     options: PeleMountOptions;
     /** 时间轴两端 / the two ends of the timeline */
     range: { now: HTMLElement; finish: HTMLElement };
+    lastStartText: string;
+    lastFinishText: string;
   } | null = null;
 
   /** countdown controls: the ring and its buttons. */
@@ -2094,7 +2192,7 @@ export class ActivitySidebarView extends ItemView {
     this.liveNodes.countdownProgress = stateLine.createDiv({ cls: 'rtt-state-progress' });
     this.liveNodes.countdown = face.createDiv({ cls: 'rtt-stopwatch-time' });
     this.paintCountdownTime(this.liveNodes.countdown, 0);
-    renderHint(parent, t('countdownRingHint'));
+    parent.createDiv({ cls: 'rtt-timer-caption', text: t('countdownRingHint') });
   }
 
   /** the countdown's button row. */
@@ -2107,49 +2205,60 @@ export class ActivitySidebarView extends ItemView {
         this.startCountdown();
         this.render();
       }, { primary: true });
-      return;
+    } else {
+      const paused = status === 'paused';
+      this.iconButton(
+        bar,
+        paused ? 'play' : 'pause',
+        paused ? t('manualResume') : t('manualPause'),
+        () => {
+          if (paused) this.deps.countdown.resume();
+          else this.deps.countdown.pause();
+          this.render();
+        },
+      );
+
+      this.iconButton(bar, 'flag', t('manualFlag'), () => {
+        if (this.deps.countdown.flag()) this.render();
+      });
+
+      //  跳段只取消本段剩下的等待，已跑的时长照常计入 / skipping cuts the wait, not the elapsed time
+      this.iconButton(bar, 'skip-forward', t('countdownSkip'), () => {
+        if (this.deps.countdown.skipPhase()) this.render();
+      });
+
+      //  手动停止走备注框，与正计时一致；自动跑完那一次由设置决定，见 main.ts
+      //  A manual stop asks for a note, as the count-up does; the automatic finish is governed by
+      //  the setting, see main.ts
+      this.iconButton(bar, 'square', t('manualStop'), () => {
+        this.deps.promptNote((note) => {
+          if (note === null) return;
+          void this.deps.countdown.stop(note).then(() => this.render());
+        });
+      });
+
+      this.iconButton(
+        bar,
+        'x',
+        t('manualDiscard'),
+        () => {
+          this.deps.countdown.discard();
+          this.render();
+        },
+        { danger: true },
+      );
     }
 
-    const paused = status === 'paused';
+    //  专注切换放最右，任何状态都在，与正计时一致 / focus toggle sits at the end in every state, matching count-up
     this.iconButton(
       bar,
-      paused ? 'play' : 'pause',
-      paused ? t('manualResume') : t('manualPause'),
+      this.countdownFocus ? 'minimize-2' : 'maximize-2',
+      this.countdownFocus ? t('manualFocusOff') : t('manualFocusOn'),
       () => {
-        if (paused) this.deps.countdown.resume();
-        else this.deps.countdown.pause();
+        this.countdownFocus = !this.countdownFocus;
         this.render();
       },
-    );
-
-    this.iconButton(bar, 'flag', t('manualFlag'), () => {
-      if (this.deps.countdown.flag()) this.render();
-    });
-
-    //  跳段只取消本段剩下的等待，已跑的时长照常计入 / skipping cuts the wait, not the elapsed time
-    this.iconButton(bar, 'skip-forward', t('countdownSkip'), () => {
-      if (this.deps.countdown.skipPhase()) this.render();
-    });
-
-    //  手动停止走备注框，与正计时一致；自动跑完那一次由设置决定，见 main.ts
-    //  A manual stop asks for a note, as the count-up does; the automatic finish is governed by
-    //  the setting, see main.ts
-    this.iconButton(bar, 'square', t('manualStop'), () => {
-      this.deps.promptNote((note) => {
-        if (note === null) return;
-        void this.deps.countdown.stop(note).then(() => this.render());
-      });
-    });
-
-    this.iconButton(
-      bar,
-      'x',
-      t('manualDiscard'),
-      () => {
-        this.deps.countdown.discard();
-        this.render();
-      },
-      { danger: true },
+      { ghost: true },
     );
   }
 
@@ -2242,128 +2351,161 @@ export class ActivitySidebarView extends ItemView {
       return;
     }
 
-    const total = planTotalSeconds(plan);
-    //  时长与统计卡、记录行使用同一种「数字 + 小号单位」排版，不再混用紧凑字符串
-    //  Durations use the same figure-plus-muted-unit treatment as the stat cards and lists.
-    const summary = root.createDiv({ cls: 'rtt-cd-plan-summary' });
-    const template = t('countdownPlanSummary').replace('{count}', String(plan.phases.length));
-    const [before = '', after = ''] = template.split('{total}');
-    summary.createSpan({ text: `${t(modeLabelKey(plan.mode))} · ${before}` });
-    appendDurationParts(summary, durationPartsNonZero(total));
-    if (after) summary.createSpan({ text: after });
-
-    //  方案画成一行色块时间轴：起点固定为「现在」，终点是理想状态下的预计完成时刻。
-    //  甘特图每段各占一行，纵向会随分段数增长；block 图始终只有一行，色块按阶段类型着色。
-    //  One row of coloured blocks from "now" to the ideal finish. A Gantt gives every phase its own
-    //  row and grows vertically; a block diagram stays one row while the blocks still carry phases.
-    this.countdownFlow?.mounted?.destroy();
-    const nowMs = this.deps.clock.now();
-    const position = state.countdown.status === 'idle'
-      ? null
-      : locatePhase(plan, selectCountdownElapsedSeconds(state, nowMs) + (state.countdown.skippedSeconds ?? 0));
-    const built = this.countdownFlowSource(plan, position, nowMs);
-    const showSeconds = this.deps.settings().countdownShowSeconds !== false;
-    const range = root.createDiv({ cls: 'rtt-cd-range' });
-    const nowLabel = range.createSpan({ cls: 'rtt-cd-range-now' });
-    range.createSpan({ cls: 'rtt-cd-range-arrow', text: '→' });
-    const finishLabel = range.createSpan({ cls: 'rtt-cd-range-finish' });
-    this.paintCountdownRange(nowLabel, finishLabel, nowMs, built.finishMs, showSeconds);
-    const flow = root.createDiv({ cls: 'rtt-cd-flow' });
-    const legend = plan.phases.length > 0 ? root.createDiv({ cls: 'rtt-cd-legend' }) : null;
-    if (legend && plan.mode === 'interval') {
-      //  不规则周期逐段列名：顺序、颜色、时长都与时间轴上的块一一对应
-      //  Irregular phases are listed one by one: order, colour and duration match their block.
-      plan.phases.forEach((phase, index) => {
-        const key = legend.createSpan({ cls: 'rtt-cd-key' });
-        key.setCssProps({ '--rtt-key-color': this.countdownPhaseColor(index, this.countdownColorSeed(plan)) });
-        const duration = formatDurationNonZero(phase.seconds);
-        //  段号已经写在块里，图例只留时长；读屏仍能听到第几段
-        //  The number lives inside its block, so the legend keeps only the duration; the aria-label
-        //  still names the segment for screen readers.
-        key.setAttribute('aria-label', `${t('countdownSegmentN').replace('{n}', String(index + 1))} ${duration}`);
-        //  只留数字，不再写「第 n 段」；时间轴块内也是同一个数字
-        //  The number alone, without the "phase n" words; the timeline block carries the same number.
-        key.createSpan({ cls: 'rtt-cd-key-index', text: String(index + 1) });
-        key.createSpan({ cls: 'rtt-cd-key-time', text: duration });
-      });
-    } else if (legend) {
-      //  番茄钟/单段按类别汇总 / pomodoro and single-phase plans total by kind
-      const kinds = new Set(plan.phases.map(phase => phase.kind));
-      const totals = new Map<string, number>();
-      for (const phase of plan.phases) totals.set(phase.kind, (totals.get(phase.kind) ?? 0) + phase.seconds);
-      for (const kind of kinds) {
-        const key = legend.createSpan({ cls: `rtt-cd-key rtt-cd-key-${kind}` });
-        key.createSpan({ text: t(phaseLabelKey(kind)) });
-        key.createSpan({ cls: 'rtt-cd-key-time', text: formatDurationNonZero(totals.get(kind) ?? 0) });
+    const visual = root.createDiv({ cls: 'rtt-phase-plan-visual' });
+    const captions = visual.createDiv({ cls: 'rtt-phase-captions' });
+    plan.phases.forEach((phase, index) => {
+      const card = captions.createDiv({ cls: 'rtt-phase-caption' });
+      card.dataset.captionPhase = String(index);
+      card.setCssProps({ '--caption-weight': String(Math.max(1, phase.seconds)), '--phase-color': this.countdownPhaseColor(index, this.countdownColorSeed(plan)) });
+      card.createSpan({ cls: 'rtt-phase-number', text: String(index + 1) });
+      const body = card.createDiv({ cls: 'rtt-phase-caption-body' });
+      body.createDiv({ cls: 'rtt-phase-name', text: phase.name || ('周期 ' + (index + 1)) });
+      body.createDiv({ cls: 'rtt-phase-caption-time', text: formatDurationNonZero(phase.seconds) });
+      setIcon(card.createSpan({ cls: 'rtt-phase-caption-check', attr: { role: 'img', 'aria-label': '已完成 / Completed' } }), 'circle-check-big');
+      const live = card.createSpan({ cls: 'rtt-phase-caption-live rtt-stopwatch-state', attr: { role: 'img' } });
+      live.createSpan({ cls: 'rtt-state-icon' });
+    });
+    const flow = visual.createDiv({ cls: 'rtt-phase-flow' });
+    flow.setAttribute('aria-label', t('countdownPlanTitle'));
+    const spans = computePhaseColumnSpans(plan);
+    plan.phases.forEach((phase, index) => {
+      const cell = flow.createDiv({ cls: 'rtt-phase-cell' });
+      cell.setCssProps({ '--phase-weight': String(spans[index] ?? 1), '--phase-color': this.countdownPhaseColor(index, this.countdownColorSeed(plan)) });
+      cell.dataset.phase = String(index);
+      cell.dataset.reorderIndex = String(index);
+      if (state.countdown.status === 'idle' && plan.mode === 'interval') {
+        const handle = cell.createEl('button', { cls: 'clickable-icon' });
+        setIcon(handle, 'grip-horizontal');
+        bindPhaseReorder(flow, cell, handle, index, 'x', (from, to) => {
+          const intervals = plan.phases.map(phase => ({ name: phase.name ?? '', seconds: phase.seconds }));
+          const [value] = intervals.splice(from, 1);
+          if (value === undefined) return;
+          intervals.splice(to, 0, value);
+          void this.deps.saveSetting({ countdownPhases: intervals }).then(() => this.render());
+        });
       }
-    }
-    this.countdownFlow = {
-      container: flow,
-      mounted: null,
-      source: built.source,
-      phase: position && !position.completed ? position.index : null,
-      minute: Math.floor(nowMs / 60000),
-      options: { zoom: false, fontSize: 10, padding: 2 },
-      range: { now: nowLabel, finish: finishLabel },
-    };
-    void this.mountCountdownFlow(flow, built.source);
+      cell.createDiv({ cls: 'rtt-phase-bar', attr: { 'aria-hidden': 'true' } });
+      // 所有阶段统一显示下方时长与完成行 / Every phase uses the same duration and completion rows.
+      const meta = cell.createDiv({ cls: 'rtt-phase-meta' });
+      meta.createDiv({ cls: 'rtt-phase-duration', text: formatDurationNonZero(phase.seconds) });
+    });
+    const progress = flow.createEl('progress', { cls: 'rtt-phase-accessible-progress', attr: { 'aria-label': t('countdownPlanTitle') } });
+    progress.max = planTotalSeconds(plan);
+    progress.value = 0;
+    const probe = flow.createDiv({ cls: 'rtt-phase-probe', attr: { 'aria-hidden': 'true' } });
+    probe.createDiv({ cls: 'rtt-phase-probe-line' });
+    setIcon(probe.createDiv({ cls: 'rtt-phase-probe-tip' }), 'triangle');
+    this.paintPhaseFlow(plan, state);
+  }
+
+  /** 原地更新阶段状态，不重建输入框 / Update phase states without rebuilding inputs. */
+  private paintPhaseFlow(plan: CountdownPlan, state: TimerState): void {
+    const cd = state.countdown;
+    const position = locatePhase(plan, selectCountdownEffectiveSeconds(state, this.deps.clock.now()));
+    this.contentEl.querySelectorAll<HTMLElement>('.rtt-phase-cell').forEach(cell => {
+      const index = Number(cell.dataset.phase);
+      cell.toggleClass('is-done', cd.status !== 'idle' && (index < position.index || position.completed));
+      cell.toggleClass('is-current', cd.status !== 'idle' && index === position.index);
+      const fraction = cd.status === 'idle' || index > position.index ? 0 : index < position.index ? 100 : 100 * position.phaseElapsed / Math.max(1, position.phaseSeconds);
+      cell.setCssProps({ '--phase-progress': `${fraction}%` });
+    });
+    this.contentEl.querySelectorAll<HTMLElement>('[data-caption-phase]').forEach(card => {
+      const done = cd.status !== 'idle' && (Number(card.dataset.captionPhase) < position.index || position.completed);
+      card.toggleClass('is-done', done);
+      const current = !done && cd.status !== 'idle' && Number(card.dataset.captionPhase) === position.index;
+      card.toggleClass('is-current', current);
+      card.toggleClass('is-future', !done && !current);
+      card.toggleClass('is-running', current && cd.status === 'running');
+      const live = card.querySelector<HTMLElement>('.rtt-phase-caption-live');
+      if (live) {
+        this.paintStateIcon(live, current ? cd.status : 'idle');
+        live.setAttribute('aria-hidden', String(!current));
+        live.setAttribute('aria-label', current ? (cd.status === 'paused' ? t('manualPaused') : t('manualRunning')) : '');
+      }
+    });
+    this.contentEl.querySelectorAll<HTMLElement>('.rtt-phase-flow').forEach(flow => {
+      flow.toggleClass('is-active', cd.status !== 'idle');
+      const progress = flow.querySelector<HTMLProgressElement>('.rtt-phase-accessible-progress');
+      if (progress) progress.value = cd.status === 'idle' ? 0 : position.elapsed;
+      const current = flow.querySelector<HTMLElement>('[data-phase="' + position.index + '"]');
+      if (!current) return;
+      // 以实际色块尺寸定位，计入间距 / Use actual block geometry, including the gaps.
+      const fraction = position.phaseElapsed / Math.max(1, position.phaseSeconds);
+      const x = current.offsetLeft + current.offsetWidth * fraction;
+      flow.setCssProps({ '--phase-probe-x': Math.max(0, Math.min(flow.clientWidth, x)) + 'px' });
+    });
   }
 
   /** 时间轴两端的读数 / the two ends of the timeline. */
-  private paintCountdownRange(now: HTMLElement, finish: HTMLElement, nowMs: number, finishMs: number, showSeconds: boolean): void {
+  private paintCountdownRange(
+    now: HTMLElement,
+    finish: HTMLElement,
+    flowState: CountdownFlowState,
+    showSeconds: boolean,
+  ): { startText: string; finishText: string } {
     const clock = (ms: number): string => formatLocalFull(new Date(ms)).slice(11, showSeconds ? 19 : 16);
-    now.setText(`${t('countdownNow')} ${clock(nowMs)}`);
-    finish.setText(t('countdownEta').replace('{time}', clock(finishMs)));
+    const startLabel = flowState.active ? t('countdownStarted') : t('countdownNow');
+    const startText = `${startLabel} ${clock(flowState.startMs)}`;
+    const finishText = t('countdownEta').replace('{time}', clock(flowState.finishMs));
+    now.setText(startText);
+    finish.setText(finishText);
+    return { startText, finishText };
+  }
+
+  /** 刷新流程图内的进度走向层 / update the directional progress overlay inside the flow chart. */
+  private paintCountdownProgress(
+    flowEl: HTMLElement,
+    progressEl: HTMLElement,
+    flowState: CountdownFlowState,
+  ): void {
+    flowEl.toggleClass('is-active', flowState.active);
+    flowEl.toggleClass('is-running', flowState.status === 'running');
+    flowEl.toggleClass('is-paused', flowState.status === 'paused');
+    flowEl.toggleClass('is-completed', flowState.completed);
+    const rounded = Math.round(flowState.progressPct * 100) / 100;
+    progressEl.setCssProps({ '--rtt-cd-progress': `${rounded}%` });
+    if (flowState.active) {
+      flowEl.setAttribute('role', 'progressbar');
+      flowEl.setAttribute('aria-valuemin', '0');
+      flowEl.setAttribute('aria-valuemax', '100');
+      flowEl.setAttribute('aria-valuenow', String(Math.round(flowState.progressPct)));
+    } else {
+      flowEl.removeAttribute('role');
+      flowEl.removeAttribute('aria-valuemin');
+      flowEl.removeAttribute('aria-valuemax');
+      flowEl.removeAttribute('aria-valuenow');
+    }
   }
 
   /**
-   * 方案时间轴 / the plan's timeline.
+   * 方案时间轴 / the plan's full timeline blocks.
    *
-   * 起点是当前时刻，终点是「理想状态下」的预计完成：运行中只排剩余部分，暂停不计入预计 ——
-   * 这张图回答的是"继续跑下去什么时候结束"，不是"暂停了多久"。
-   *
-   * Starts at the present and ends at the ideal finish: a running plan schedules only what is left,
-   * and pauses are excluded. The question is "when will this end if I keep going", not "how long
-   * was I paused".
+   * 始终渲染完整方案的全部阶段，不再在运行中裁掉已完成阶段：进度由叠加层按列宽比例推进。
+   * Always renders the complete plan's phases without dropping completed ones: progress is shown
+   * by the overlay aligned to the exact column spans.
    */
-  private countdownFlowSource(
-    plan: CountdownPlan,
-    position: CountdownPosition | null,
-    nowMs: number,
-  ): { source: string; finishMs: number } {
-    const schedule = this.countdownSchedule(plan, position, nowMs);
-    const remainingSeconds = position
-      ? (position.completed ? 0 : Math.max(0, position.total - position.elapsed))
-      : planTotalSeconds(plan);
-    const finishMs = nowMs + remainingSeconds * 1000;
-    if (schedule.length === 0) {
-      return {
-        source: `block-beta\n    columns 1\n    done["${t('countdownCompleted')}"]`,
-        finishMs,
-      };
+  private countdownFlowSource(plan: CountdownPlan): string {
+    const phases = plan.phases;
+    if (phases.length === 0) {
+      return `block-beta\n    columns 1\n    done["${t('countdownCompleted')}"]`;
     }
 
-    //  时间按比例换成列：目标总列数固定，块宽仍随真实时长变化，且始终只占一行
-    //  Time becomes columns on a fixed scale: block widths still follow real durations while the
-    //  diagram stays a single row.
-    const totalSeconds = schedule.reduce((sum, item) => sum + item.seconds, 0) || 1;
-    const targetColumns = Math.max(schedule.length, 48);
-    const spans = schedule.map(item => Math.max(1, Math.round((item.seconds / totalSeconds) * targetColumns)));
+    const spans = computePhaseColumnSpans(plan);
     const columns = spans.reduce((sum, span) => sum + span, 0);
     const lines = ['block-beta', `    columns ${columns}`];
-    schedule.forEach((item, index) => {
+    phases.forEach((phase, index) => {
       //  块内写轮数/段号：不规则是第几段，番茄钟是第几轮，单段倒计时固定 1
       //  The block carries its round/segment number: nth irregular phase, nth pomodoro cycle, or 1.
       const number = plan.mode === 'interval'
-        ? String(item.phaseIndex + 1)
-        : plan.mode === 'pomodoro' ? String(Math.floor(item.phaseIndex / 2) + 1) : '1';
-      lines.push(`    p${index}["${number}"]:${spans[index]}`);
+        ? String(index + 1)
+        : plan.mode === 'pomodoro' ? String(Math.floor(index / 2) + 1) : '1';
+      lines.push(`    p${index}["${number}"]:${spans[index] ?? 1}`);
     });
     if (plan.mode === 'interval') {
       //  每一段一个颜色，按段号取色：重绘时颜色不跳，相邻段也尽量不同
       //  One colour per segment, keyed by its index: stable across redraws and varied between neighbours.
-      schedule.forEach((item, index) => {
-        const color = this.countdownPhaseColor(item.phaseIndex, this.countdownColorSeed(plan));
+      phases.forEach((_phase, index) => {
+        const color = this.countdownPhaseColor(index, this.countdownColorSeed(plan));
         lines.push(`    classDef rttPhase${index} fill:${color},stroke:${color}`);
         lines.push(`    class p${index} rttPhase${index}`);
       });
@@ -2371,12 +2513,12 @@ export class ActivitySidebarView extends ItemView {
       lines.push('    classDef rttFocus fill:var(--interactive-accent),stroke:var(--interactive-accent)');
       lines.push('    classDef rttBreak fill:var(--color-green),stroke:var(--color-green)');
       lines.push('    classDef rttSegment fill:var(--color-blue),stroke:var(--color-blue)');
-      schedule.forEach((item, index) => {
-        const cls = item.kind === 'focus' ? 'rttFocus' : item.kind === 'break' ? 'rttBreak' : 'rttSegment';
+      phases.forEach((phase, index) => {
+        const cls = phase.kind === 'focus' ? 'rttFocus' : phase.kind === 'break' ? 'rttBreak' : 'rttSegment';
         lines.push(`    class p${index} ${cls}`);
       });
     }
-    return { source: lines.join('\n'), finishMs };
+    return lines.join('\n');
   }
 
   /**
@@ -2396,101 +2538,145 @@ export class ActivitySidebarView extends ItemView {
     const palette = [
       'var(--color-red)',
       'var(--color-orange)',
-      'var(--color-yellow)',
-      'var(--color-green)',
-      'var(--color-cyan)',
       'var(--color-blue)',
       'var(--color-purple)',
       'var(--color-pink)',
     ];
-    return palette[(index * 5 + seed) % palette.length] ?? 'var(--interactive-accent)';
+    return palette[(index * 3 + seed) % palette.length] ?? 'var(--interactive-accent)';
   }
 
-  /** 从「现在」开始的剩余排程 / the remaining schedule starting at the present. */
-  private countdownSchedule(
-    plan: CountdownPlan,
-    position: CountdownPosition | null,
-    nowMs: number,
-  ): Array<{
-    label: string;
-    phaseIndex: number;
-    kind: 'focus' | 'break' | 'segment';
-    startMs: number;
-    seconds: number;
-  }> {
-    const out: Array<{
-      label: string;
-      phaseIndex: number;
-      kind: 'focus' | 'break' | 'segment';
-      startMs: number;
-      seconds: number;
-    }> = [];
-    const phases = plan.phases;
-    let cursor = nowMs;
-    const push = (index: number, seconds: number): void => {
-      const phase = phases[index];
-      if (!phase || seconds < 1) return;
-      const name = phase.kind === 'segment'
-        ? t('countdownSegmentN').replace('{n}', String(index + 1))
-        : t(phaseLabelKey(phase.kind));
-      const duration = formatDurationWithSeconds(Math.round(seconds));
-      const label = position && index === position.index && !position.completed
-        ? `${name} · ${t('countdownRemainingLabel').replace('{time}', duration)}`
-        : `${name} · ${duration}`;
-      out.push({ label, phaseIndex: index, kind: phase.kind, startMs: cursor, seconds });
-      cursor += seconds * 1000;
-    };
-
-    if (position?.completed) return out;
-    //  空闲排完整方案；运行中从当前段排到结束 —— 后续轮次同样要有色块
-    //  Idle lays out the whole plan; running lays out from the current phase to the end — later
-    //  cycles keep their bars too.
-    const start = position ? position.index : 0;
-    for (let index = start; index < phases.length; index++) {
-      push(index, position && index === position.index ? position.remaining : phases[index]!.seconds);
-    }
-    return out;
-  }
-
-  /** 挂载/更新流程图 / mount the flow chart, then let phase changes update it in place. */
-  private async mountCountdownFlow(container: HTMLElement, source: string): Promise<void> {
+  /** 挂载流程图 / mount the full plan's block diagram once. */
+  private async mountCountdownFlow(chart: HTMLElement, source: string): Promise<void> {
     const pele = await loadPele();
     const flow = this.countdownFlow;
-    if (!pele || !flow || flow.container !== container || !container.isConnected) return;
+    if (!pele || !flow || flow.chart !== chart || !chart.isConnected) return;
     try {
-      flow.mounted = pele.mount(container, flow.source || source, flow.options);
+      flow.mounted = pele.mount(chart, flow.source || source, flow.options);
     } catch (error) {
       this.deps.log.warn('[RTT][sidebar] 方案流程图渲染失败 / plan flow render failed:', error);
     }
   }
 
   /**
-   * 段切换或整分钟推进时重画时间轴 / redraw on a phase turn or a whole-minute advance.
+   * 每秒同步流程图进度与预计完成时刻 / sync progress overlay and ETA on each tick.
    *
-   * 甘特图的起点是「现在」：运行中每分钟重画一次，跑久了也不会留下一条从旧时刻开始的条。
-   * 暂停与空闲不推进刻度，预计完成时刻因此保持不动。
-   *
-   * The Gantt starts at "now": while running it redraws once a minute so a long run does not keep
-   * a bar anchored to a stale start. Paused and idle keep the tick still, so the estimate stays put.
+   * 完整方案块图无需重绘；空闲时同步「现在 → 预计」预览时刻，运行中推进进度走向层，并在预计
+   * 完成时刻变化时（继续计时或跳段）更新右端文字。
+   * The full plan block chart stays mounted without redraws; idle keeps "now → ETA" fresh, while
+   * running moves the progress overlay and updates ETA when it changes (after resuming or skipping).
    */
-  private syncCountdownFlow(
-    plan: CountdownPlan,
-    position: CountdownPosition | null,
-    nowMs: number,
-    advanceMinute: boolean,
-  ): void {
+  private syncCountdownFlow(plan: CountdownPlan, state: TimerState, nowMs: number): void {
+    this.paintPhaseFlow(plan, state);
     const flow = this.countdownFlow;
     if (!flow) return;
-    const phase = position && !position.completed ? position.index : null;
-    const minute = advanceMinute ? Math.floor(nowMs / 60000) : flow.minute;
-    if (flow.phase === phase && flow.minute === minute) return;
-    flow.phase = phase;
-    flow.minute = minute;
-    const built = this.countdownFlowSource(plan, position, nowMs);
-    flow.source = built.source;
-    flow.mounted?.update(flow.source);
-    this.paintCountdownRange(flow.range.now, flow.range.finish, nowMs, built.finishMs,
-      this.deps.settings().countdownShowSeconds !== false);
+    const flowState = computeCountdownFlowState(plan, state.countdown, nowMs);
+    this.paintCountdownProgress(flow.container, flow.progress, flowState);
+    const showSeconds = this.deps.settings().countdownShowSeconds !== false;
+    const clock = (ms: number): string => formatLocalFull(new Date(ms)).slice(11, showSeconds ? 19 : 16);
+    const startLabel = flowState.active ? t('countdownStarted') : t('countdownNow');
+    const startText = `${startLabel} ${clock(flowState.startMs)}`;
+    const finishText = t('countdownEta').replace('{time}', clock(flowState.finishMs));
+    if (flow.lastStartText !== startText) {
+      flow.range.now.setText(startText);
+      flow.lastStartText = startText;
+    }
+    if (flow.lastFinishText !== finishText) {
+      flow.range.finish.setText(finishText);
+      flow.lastFinishText = finishText;
+    }
+  }
+
+  /**
+   * 倒计时数据预览热力图 / the countdown-timing heatmap preview.
+   *
+   * 与正计时热力图共用同一套按小时分布、暂停覆盖层、标记竖线与点击编辑明细，配色沿用总看板里的
+   * 倒计时橙色，让两处图例一致。
+   * Shares the count-up heatmap's hourly layout, pause overlays, mark ticks and clickable editable
+   * detail, coloured in the overview's countdown orange so legends stay consistent across panels.
+   */
+  private renderCountdownHeatmap(root: HTMLElement): void {
+    const head = root.createDiv({ cls: 'rtt-heatmap-wrap rtt-cd-heatmap' });
+
+    this.renderDayNav(head);
+
+    const sessions = this.deps.history.getCountdownSessions();
+    const rows = buildManualDayRows(sessions, this.day);
+    const marks = buildManualDayFlags(sessions, this.day);
+    const selectRound = (target: HTMLElement, id: string, hour: number): void => {
+      target.addClass('is-clickable');
+      target.setAttribute('role', 'button');
+      target.tabIndex = 0;
+      const select = (): void => {
+        const segment = [...head.querySelectorAll<HTMLElement>('.rtt-hm-seg')].find((element) =>
+          element.dataset.rttGroup === id
+          && Number(element.closest<HTMLElement>('.rtt-hm-row')?.dataset.rttHour) === hour);
+        segment?.click();
+      };
+      target.addEventListener('click', select);
+      target.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); select(); }
+      });
+    };
+
+    const labelOf = (session: ManualSession): string => {
+      if (session.note) return session.note;
+      const mode = 'mode' in session ? (session as CountdownSession).mode : 'down';
+      return t(modeLabelKey(mode));
+    };
+
+    const drawn = this.renderClickableHeatmap(
+      head,
+      rows,
+      () => 'rtt-hm-countdown',
+      (segment) =>
+        `${segment.session.startTime.slice(11)} · ${formatDurationWithSeconds(segment.session.durationSeconds)}` +
+        ` · ${labelOf(segment.session)}`,
+      (block) => ({
+        what: labelOf(block.members[0]!.session),
+        icon: 'hourglass',
+        kind: 'manual',
+      }),
+      this.cachedEvents(),
+      this.day,
+      [
+        { key: 'rtt-hm-countdown', className: 'rtt-hm-countdown', label: t('panelCountdown') },
+        { key: 'pause', className: 'rtt-hm-pause-block', label: t('recChannelPaused') },
+        { key: 'flag', className: 'rtt-hm-flag', label: t('manualFlag') },
+      ],
+      (bar, hour) => {
+        if (!this.hiddenHeatmap.has('pause')) {
+          for (const pause of rows[hour]!.pauseSegments) {
+            const block = bar.createDiv({ cls: 'rtt-hm-pause-block' });
+            setTooltip(block, t('evPause'));
+            selectRound(block, pause.session.id, hour);
+            block.setCssProps({
+              left: `${(pause.startMinute / 60) * 100}%`,
+              width: `${Math.max(0.4, (pause.durationMinutes / 60) * 100)}%`,
+            });
+          }
+        }
+
+        if (!this.hiddenHeatmap.has('flag')) {
+          for (const mark of marks) {
+            if (Math.floor(mark.atMinute / 60) !== hour) continue;
+            const tick = bar.createDiv({ cls: 'rtt-hm-flag' });
+            selectRound(tick, mark.session.id, hour);
+            tick.setCssProps({ left: `${((mark.atMinute % 60) / 60) * 100}%` });
+            setTooltip(
+              tick,
+              `${t('manualFlagAt').replace('{n}', String(mark.index))} · ${formatDurationWithSeconds(
+                mark.intervalSeconds,
+              )}`,
+            );
+          }
+        }
+      },
+      { groupOf: (segment) => segment.session.id, render: (panel, segment) => this.renderEditableSession(panel, segment.session, 'countdown') },
+    );
+
+    if (!drawn) {
+      head.createDiv({ cls: 'rtt-list-empty', text: t('countdownNoRecords') });
+    }
   }
 
   /** 这一天的倒计时记录 / that day's countdown runs. */
@@ -2689,7 +2875,7 @@ export class ActivitySidebarView extends ItemView {
     const countdown = state.countdown;
     if (!documentLedgerOnly && countdown.status !== 'idle' && countdown.plan) {
       const paused = countdown.status === 'paused';
-      const position = locatePhase(countdown.plan, selectCountdownElapsedSeconds(state, now) + (countdown.skippedSeconds ?? 0));
+      const position = locatePhase(countdown.plan, selectCountdownEffectiveSeconds(state, now));
       tasks.push({
         id: 'countdown',
         kind: 'countdown',
@@ -3803,7 +3989,7 @@ export class ActivitySidebarView extends ItemView {
           } else if (entry.kind === 'countdown') {
             const plan = state.countdown.plan;
             const position = plan
-              ? locatePhase(plan, selectCountdownElapsedSeconds(state, now) + (state.countdown.skippedSeconds ?? 0))
+              ? locatePhase(plan, selectCountdownEffectiveSeconds(state, now))
               : null;
             seconds = position?.remaining ?? 0;
           } else {
@@ -3952,7 +4138,7 @@ export class ActivitySidebarView extends ItemView {
     //  The skip offset affects phase location only; readings and saved durations stay real elapsed time.
     const position: CountdownPosition | null = idle
       ? null
-      : locatePhase(plan, selectCountdownElapsedSeconds(state, nowMs) + (countdown.skippedSeconds ?? 0));
+      : locatePhase(plan, selectCountdownEffectiveSeconds(state, nowMs));
 
     const remaining = position ? position.remaining : total;
     const phaseIndex = position ? position.index : 0;
@@ -3992,8 +4178,8 @@ export class ActivitySidebarView extends ItemView {
       }
     }
 
-    //  段切换与整分钟推进只更新甘特图，不重绘整块面板
-    //  A phase turn or a minute tick only updates the Gantt, never re-renders the whole panel.
-    this.syncCountdownFlow(plan, position, nowMs, countdown.status === 'running');
+    //  每秒推进流程图内的进度走向与预计完成时刻，不重绘整块面板
+    //  Advance the flow chart's progress overlay and ETA in place without re-rendering the panel.
+    this.syncCountdownFlow(plan, state, nowMs);
   }
 }

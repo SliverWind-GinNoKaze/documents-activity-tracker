@@ -22,11 +22,13 @@
  * which is what makes the phase boundary testable without timers.
  */
 
+import type { ManualStatus } from './constants';
 import type { TranslationKey } from './i18n';
 import type {
   CountdownMode,
   CountdownPhase,
   CountdownPlan,
+  CountdownTimerState,
   PluginSettings,
 } from './types';
 
@@ -57,6 +59,9 @@ export interface CountdownConfig {
   repeat: boolean;
   /** 不规则周期的各段分钟数 / minutes per phase for `interval` */
   intervals: number[];
+  baseNames?: { down: string; focus: string; break: string };
+  baseSeconds?: { down: number; focus: number; break: number };
+  namedPhases?: Array<{ name: string; seconds: number }>;
 }
 
 /** 用户设置里的原始值可能来自旧版本或被手改，一律夹到合法区间 / clamp anything into range. */
@@ -88,6 +93,15 @@ export function normalizeIntervals(values: readonly unknown[] | undefined): numb
   return cleaned.length > 0 ? cleaned : [...DEFAULT_INTERVALS];
 }
 
+/** 秒级周期配置；空值保留旧分钟配置 / Second-based phases; empty means legacy minutes. */
+export function normalizeNamedPhases(raw: unknown): Array<{ name: string; seconds: number }> {
+  if (!Array.isArray(raw)) return [];
+  return raw.slice(0, MAX_INTERVAL_PHASES).flatMap((value: unknown) => {
+    if (!value || typeof value !== 'object' || !('seconds' in value) || typeof value.seconds !== 'number' || !Number.isFinite(value.seconds)) return [];
+    return [{ name: 'name' in value && typeof value.name === 'string' ? value.name.trim().slice(0, 120) : '', seconds: Math.max(1, Math.min(86400, Math.round(value.seconds))) }];
+  });
+}
+
 /** 从设置里取出配置 / read the config out of settings. */
 export function countdownConfigFrom(
   settings: Pick<
@@ -99,16 +113,19 @@ export function countdownConfigFrom(
     | 'countdownCycles'
     | 'countdownRepeat'
     | 'countdownIntervals'
-  >,
+  > & Partial<Pick<PluginSettings, 'countdownPhases' | 'countdownBaseSeconds' | 'countdownBaseNames'>>,
 ): CountdownConfig {
   return {
     mode: normalizeMode(settings.countdownMode),
+    ...(settings.countdownBaseNames ? { baseNames: settings.countdownBaseNames } : {}),
+    ...(settings.countdownBaseSeconds ? { baseSeconds: settings.countdownBaseSeconds } : {}),
     downMinutes: clampMinutes(settings.countdownMinutes, 25),
     focusMinutes: clampMinutes(settings.countdownFocusMinutes, 25),
     breakMinutes: clampMinutes(settings.countdownBreakMinutes, 5),
     cycles: clampCycles(settings.countdownCycles),
     repeat: settings.countdownRepeat === true,
     intervals: normalizeIntervals(settings.countdownIntervals),
+    ...(normalizeNamedPhases(settings.countdownPhases).length ? { namedPhases: normalizeNamedPhases(settings.countdownPhases) } : {}),
   };
 }
 
@@ -118,8 +135,8 @@ export function normalizeMode(value: unknown): CountdownMode {
 }
 
 /** 分钟 → 分段 / minutes to a phase. */
-function phase(kind: CountdownPhase['kind'], minutes: number): CountdownPhase {
-  return { kind, seconds: clampMinutes(minutes, MIN_PHASE_MINUTES) * 60 };
+function phase(kind: CountdownPhase['kind'], minutes: number, seconds?: number, name?: string): CountdownPhase {
+  return { kind, ...(typeof name === 'string' && name.trim() ? { name: name.trim().slice(0,120) } : {}), seconds: typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0 ? Math.max(1, Math.min(86400, Math.round(seconds))) : clampMinutes(minutes, MIN_PHASE_MINUTES) * 60 };
 }
 
 /**
@@ -138,15 +155,15 @@ export function buildCountdownPlan(config: CountdownConfig): CountdownPlan {
   if (config.mode === 'pomodoro') {
     const cycles = config.repeat ? clampCycles(config.cycles) : 1;
     for (let index = 0; index < cycles; index++) {
-      phases.push(phase('focus', config.focusMinutes));
-      phases.push(phase('break', config.breakMinutes));
+      phases.push(phase('focus', config.focusMinutes, config.baseSeconds?.focus, config.baseNames?.focus));
+      phases.push(phase('break', config.breakMinutes, config.baseSeconds?.break, config.baseNames?.break));
     }
   } else if (config.mode === 'interval') {
-    for (const minutes of normalizeIntervals(config.intervals)) {
-      phases.push(phase('segment', minutes));
-    }
+    const named = normalizeNamedPhases(config.namedPhases);
+    if (named.length) phases.push(...named.map(item => ({ kind: 'segment' as const, ...item })));
+    else for (const minutes of normalizeIntervals(config.intervals)) phases.push(phase('segment', minutes));
   } else {
-    phases.push(phase('focus', config.downMinutes));
+    phases.push(phase('focus', config.downMinutes, config.baseSeconds?.down, config.baseNames?.down));
   }
 
   return { mode: config.mode, phases };
@@ -185,7 +202,9 @@ export interface CountdownPosition {
  */
 export function locatePhase(plan: CountdownPlan, elapsedSeconds: number): CountdownPosition {
   const total = planTotalSeconds(plan);
-  const elapsed = Math.max(0, Math.min(total, Math.floor(elapsedSeconds)));
+  //  浮点加法可能出现 9.999999999999998，加极小容差避免卡在段边界前 1 秒
+  //  Floating-point sums can land at 9.999999999999998; a tiny epsilon prevents stalling 1s short of a phase boundary.
+  const elapsed = Math.max(0, Math.min(total, Math.floor(elapsedSeconds + 1e-9)));
 
   if (plan.phases.length === 0) {
     return {
@@ -250,4 +269,101 @@ export function modeLabelKey(mode: CountdownMode): TranslationKey {
   if (mode === 'pomodoro') return 'countdownModePomodoro';
   if (mode === 'interval') return 'countdownModeInterval';
   return 'countdownModeDown';
+}
+
+/** 方案时间轴的块列宽计算 / compute block-beta column spans for a full plan. */
+export function computePhaseColumnSpans(plan: CountdownPlan, targetColumns = 48): number[] {
+  const phases = plan.phases;
+  if (phases.length === 0) return [];
+  const totalSeconds = planTotalSeconds(plan) || 1;
+  const scale = Math.max(phases.length, targetColumns);
+  return phases.map((phase_) => Math.max(1, Math.round((phase_.seconds / totalSeconds) * scale)));
+}
+
+/** 方案流程图的时间范围与进度 / timeline endpoints and visual progress for the flow diagram. */
+export interface CountdownFlowState {
+  /** 是否处于已开始状态（运行中或已暂停）/ whether a run is active (running or paused) */
+  active: boolean;
+  status: ManualStatus;
+  /** 左端时刻：空闲为当前时刻，开始后固定为开始时刻 / left endpoint: now when idle, fixed start when active */
+  startMs: number;
+  /** 右端预计完成时刻：暂停期间保持冻结，继续计时后刷新 / ETA: frozen while paused, refreshes on resume */
+  finishMs: number;
+  /** 映射到流程图列宽后的进度百分比 [0, 100] / visual progress percentage mapped to block column spans */
+  progressPct: number;
+  /** 是否已完成整套方案 / whether the whole plan has completed */
+  completed: boolean;
+}
+
+/**
+ * 推导方案流程图的时间端点与进度位置 / derive timeline endpoints and progress for the flow chart.
+ *
+ * 开始后左端锁定在 `startTimestamp` 不再刷新；进度只计净计时长与已跳段偏移，暂停不计；
+ * 预计完成时刻在暂停期间保持不变（`pausedMs` 仅在继续计时时累加当前暂停），继续计时后自动刷新。
+ * Once started, the left endpoint stays anchored to `startTimestamp`; progress counts only net
+ * active time plus skipped offsets (pauses excluded); ETA stays frozen while paused because
+ * `pausedMs` absorbs an open pause only on resume, refreshing ETA once running again.
+ */
+export function computeCountdownFlowState(
+  plan: CountdownPlan,
+  countdown: Pick<
+    CountdownTimerState,
+    'status' | 'startTimestamp' | 'pausedMs' | 'pauseStartTimestamp' | 'skippedSeconds'
+  >,
+  nowMs: number,
+): CountdownFlowState {
+  const totalSeconds = planTotalSeconds(plan);
+  if (countdown.status === 'idle' || countdown.startTimestamp === null) {
+    return {
+      active: false,
+      status: 'idle',
+      startMs: nowMs,
+      finishMs: nowMs + totalSeconds * 1000,
+      progressPct: 0,
+      completed: false,
+    };
+  }
+
+  const ongoingPause =
+    countdown.status === 'paused'
+      ? Math.max(0, nowMs - (countdown.pauseStartTimestamp ?? nowMs))
+      : 0;
+  const elapsedMs = Math.max(0, nowMs - countdown.startTimestamp - countdown.pausedMs - ongoingPause);
+  const skipped = Math.max(0, countdown.skippedSeconds ?? 0);
+  const effectiveElapsed = Math.max(0, Math.min(totalSeconds, elapsedMs / 1000 + skipped));
+  const finishMs =
+    countdown.startTimestamp + countdown.pausedMs + Math.max(0, (totalSeconds - skipped) * 1000);
+  const completed = totalSeconds <= 0 || effectiveElapsed >= totalSeconds;
+
+  const spans = computePhaseColumnSpans(plan);
+  const totalCols = spans.reduce((sum, span) => sum + span, 0);
+  let progressPct = 0;
+
+  if (completed || totalCols === 0) {
+    progressPct = totalSeconds > 0 ? 100 : 0;
+  } else {
+    let cursorSeconds = 0;
+    let cursorCols = 0;
+    for (let index = 0; index < plan.phases.length; index++) {
+      const phaseSeconds = plan.phases[index]!.seconds;
+      const span = spans[index] ?? 1;
+      const endSeconds = cursorSeconds + phaseSeconds;
+      if (effectiveElapsed < endSeconds) {
+        const phaseFrac = phaseSeconds > 0 ? (effectiveElapsed - cursorSeconds) / phaseSeconds : 1;
+        progressPct = ((cursorCols + span * phaseFrac) / totalCols) * 100;
+        break;
+      }
+      cursorSeconds = endSeconds;
+      cursorCols += span;
+    }
+  }
+
+  return {
+    active: true,
+    status: countdown.status,
+    startMs: countdown.startTimestamp,
+    finishMs,
+    progressPct: Math.max(0, Math.min(100, progressPct)),
+    completed,
+  };
 }

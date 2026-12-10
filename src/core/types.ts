@@ -32,6 +32,8 @@ export type AttributionPolicy = 'reading' | 'paused' | 'ignored';
  * fields); the last 2 are the new feature toggles. Defaults live in defaults.ts.
  */
 export interface PluginSettings {
+  panelLabelMode: string;
+  countdownFocusFlow: boolean;
   /** 'blacklist' | 'whitelist' */
   filterMode: string;
   /** comma or newline separated */
@@ -243,6 +245,10 @@ export interface PluginSettings {
   countdownRepeat: boolean;
   /** 不规则周期的各段分钟数 / minutes per phase for the irregular mode */
   countdownIntervals: number[];
+  countdownPhases: Array<{ name: string; seconds: number }>;
+  countdownPresets: CountdownPreset[];
+  countdownBaseSeconds: { down: number; focus: number; break: number };
+  countdownBaseNames: { down: string; focus: string; break: string };
   /**
    * 自动跑完最后一段时是否询问备注 / whether finishing the last phase asks for a note.
    *
@@ -570,6 +576,7 @@ export type CountdownMode = 'down' | 'pomodoro' | 'interval';
  * `kind` only affects the wording; it plays no part in timing.
  */
 export interface CountdownPhase {
+  name?: string;
   kind: 'focus' | 'break' | 'segment';
   seconds: number;
 }
@@ -818,7 +825,7 @@ export type TimerAction =
   | { type: Extract<ActionType, 'MANUAL_STOP'> }
   | {
       type: Extract<ActionType, 'MANUAL_FLAG'>;
-      payload: { atSeconds: number; atTime: string; label: string };
+      payload: { atSeconds: number; atMs?: number; atTime: string; label: string };
     }
   | {
       type: Extract<ActionType, 'MANUAL_UNFLAG'>;
@@ -875,7 +882,7 @@ export type TimerAction =
     }
   | {
       type: Extract<ActionType, 'COUNTDOWN_FLAG'>;
-      payload: { atSeconds: number; atTime: string; label: string; phase: number };
+      payload: { atSeconds: number; atMs?: number; atTime: string; label: string; phase: number };
     }
   | {
       type: Extract<ActionType, 'COUNTDOWN_UNFLAG'>;
@@ -1038,4 +1045,17 @@ export interface MigrationReport {
   droppedMalformed: number;
 
   unknownEventTypes: string[];
+}
+
+/** 可复用的周期方案，不包含计时状态 / Reusable plans without live timer state. */
+export interface CountdownPreset {
+  baseNames?: { down: string; focus: string; break: string };
+  name: string;
+  mode: CountdownMode;
+  downMinutes: number;
+  focusMinutes: number;
+  breakMinutes: number;
+  repeat: boolean;
+  cycles: number;
+  phases: Array<{ name: string; seconds: number }>;
 }

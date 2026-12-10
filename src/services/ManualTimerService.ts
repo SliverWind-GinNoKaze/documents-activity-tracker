@@ -81,7 +81,7 @@ export class ManualTimerService {
 
       this.deps.store.dispatch({
         type: ActionTypes.MANUAL_FLAG,
-        payload: { atSeconds: mark.atSeconds, atTime: mark.atTime, label },
+        payload: { atSeconds: mark.atSeconds, atMs: mark.atMs, atTime: mark.atTime, label },
       });
 
       return mark;

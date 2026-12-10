@@ -58,6 +58,8 @@ export class ReadTimeSettingTab extends PluginSettingTab {
     });
   }
 
+  private category: string | null = null;
+
   override display(): void {
     //  设置页经常整块重建（开关、模式、状态栏槽位改变后都要重排），而 `empty()` 会把滚动位置
     //  一并清零 —— 用户每改一次就被弹回页首。重建前记录本元素及所有可滚动祖先的位置，建完还原。
@@ -154,12 +156,36 @@ export class ReadTimeSettingTab extends PluginSettingTab {
 
   /** 真正构建设置项；滚动位置由 {@link display} 负责保持 / builds the tab; `display` keeps the scroll. */
   private renderSettings(): void {
-    const { containerEl } = this;
-    containerEl.empty();
+    const host = this.containerEl;
+    host.empty();
+    const categories = [
+      ['general', 'activity', '计时与追踪', '功能开关、自动开始与文档追踪'],
+      ['countdown', 'hourglass', '倒计时', '倒计时开关、专注过程图与收尾备注'],
+      ['storage', 'database', '数据与保存', '落盘时机与数据库路径'],
+      ['appearance', 'palette', '显示与顶栏', '时间格式、顶栏标签与状态栏'],
+      ['filters', 'filter', '过滤与排除', '追踪范围与忽略列表'],
+    ];
+    if (!this.category) {
+      new Setting(host).setName(t('settingsTitle')).setHeading();
+      for (const [id, , title, desc] of categories) {
+        // 使用原生设置行与图标按钮 / Use native setting rows and icon controls.
+        new Setting(host).setName(title!).setDesc(desc!).addExtraButton(button => button
+          .setIcon('chevron-right')
+          .setTooltip(title!)
+          .onClick(() => { this.category = id!; this.display(); }));
+      }
+      return;
+    }
+    const title = categories.find(([id]) => id === this.category)?.[2] ?? t('settingsTitle');
+    new Setting(host).setName(title).setHeading().setClass('rtt-settings-heading')
+      .addExtraButton(button => button.setIcon('chevron-left').setTooltip('返回分类 / Back to categories')
+        .onClick(() => { this.category = null; this.display(); }));
+    const sections = new Map<string, HTMLElement>();
+    for (const [id] of categories) { const el = host.createDiv(); el.hidden = id !== this.category; sections.set(id!, el); }
+    let containerEl = sections.get('general')!;
 
     const settings = this.deps.settings();
 
-    new Setting(containerEl).setName(t('settingsTitle')).setHeading();
 
     // feature toggles ────────────────────────────────────────
     new Setting(containerEl)
@@ -245,6 +271,8 @@ export class ReadTimeSettingTab extends PluginSettingTab {
           this.save({ countPluginViewsAsReading: value });
         }));
 
+    containerEl = sections.get('countdown')!;
+    new Setting(containerEl).setName('全屏圆环顶部显示过程图').addToggle(toggle => toggle.setValue(settings.countdownFocusFlow).onChange(value => { this.save({ countdownFocusFlow: value }); }));
     // 倒计时 / countdown ──────────────────────────────────────────
     //
     //  与正计时分开的一整组：它是另一本账，开关、模式与时长都只属于它。方案在开始时冻结，所以这里
@@ -280,6 +308,7 @@ export class ReadTimeSettingTab extends PluginSettingTab {
         }),
       );
 
+    containerEl = sections.get('storage')!;
     // 落盘时机 / when the vault file is written ────────────────────
     new Setting(containerEl).setName(t('flushTitle')).setDesc(t('flushDesc')).setHeading();
 
@@ -342,6 +371,8 @@ export class ReadTimeSettingTab extends PluginSettingTab {
           }),
       );
 
+    containerEl = sections.get('appearance')!;
+    new Setting(containerEl).setName('顶栏按钮标签显示时机').addDropdown(dropdown => dropdown.addOptions({ always: '始终显示', interactive: '仅在选中和浮动/长按时显示', selected: '仅在选中时显示', held: '仅在浮动/长按时显示', never: '不显示' }).setValue(settings.panelLabelMode).onChange(value => { this.save({ panelLabelMode: value }); }));
     // display ──────────────────────────────────────────────────
     new Setting(containerEl)
       .setName(t('displayMode'))
@@ -404,6 +435,7 @@ export class ReadTimeSettingTab extends PluginSettingTab {
         });
     });
 
+    containerEl = sections.get('filters')!;
     // filtering ────────────────────────────────────────────────
     new Setting(containerEl)
       .setName(t('filterMode'))
@@ -432,6 +464,7 @@ export class ReadTimeSettingTab extends PluginSettingTab {
 
     this.renderIgnoreSection(containerEl, settings);
 
+    containerEl = sections.get('storage')!;
     // storage ─────────────────────────────────────────────────
     new Setting(containerEl)
       .setName(t('dataPath'))

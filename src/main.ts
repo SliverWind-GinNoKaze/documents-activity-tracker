@@ -32,7 +32,7 @@ import {
   type LiveSnapshot,
   type LiveTimerEntry,
 } from './data/liveTimerSnapshot';
-import { selectCountdownElapsedSeconds, selectManualElapsedSeconds } from './core/selectors';
+import { selectCountdownElapsedMs, selectManualElapsedMs } from './core/selectors';
 import { ActionTypes, MANUAL_STATUS } from './core/constants';
 import { isPluginViewKey } from './core/activePath';
 import { withEntryIgnored } from './core/ignoreTargets';
@@ -331,6 +331,11 @@ export default class ReadTimeTrackerPlugin extends Plugin {
         legacyPath: () => this.legacyPath(),
       }),
     );
+
+    this.addCommand({
+      id: 'open-main-window', name: '在主窗口打开 / Open in main window',
+      callback: () => { void this.app.workspace.getLeaf('tab').setViewState({ type: VIEW_TYPE_RTT_SIDEBAR, active: true }); },
+    });
 
     // commands ─────────────────────────────────────────────────
     this.addCommand({
@@ -877,7 +882,7 @@ export default class ReadTimeTrackerPlugin extends Plugin {
       const manual: LiveTimerEntry | undefined = state.manual.status !== MANUAL_STATUS.IDLE
         ? {
             startedAt: state.manual.startedAt,
-            elapsedMs: selectManualElapsedSeconds(state, now) * 1000,
+            elapsedMs: selectManualElapsedMs(state, now),
             pausedMs: state.manual.pausedMs,
             pauses: state.manual.pauses,
             flags: state.manual.flags,
@@ -888,7 +893,7 @@ export default class ReadTimeTrackerPlugin extends Plugin {
       const countdown = state.countdown.status !== MANUAL_STATUS.IDLE && state.countdown.plan
         ? {
             startedAt: state.countdown.startedAt,
-            elapsedMs: selectCountdownElapsedSeconds(state, now) * 1000,
+            elapsedMs: selectCountdownElapsedMs(state, now),
             pausedMs: state.countdown.pausedMs,
             pauses: state.countdown.pauses,
             flags: state.countdown.flags,

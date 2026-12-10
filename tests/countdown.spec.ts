@@ -12,6 +12,8 @@ import {
   buildCountdownPlan,
   clampCycles,
   clampMinutes,
+  computeCountdownFlowState,
+  computePhaseColumnSpans,
   countdownConfigFrom,
   locatePhase,
   planTotalSeconds,
@@ -332,5 +334,126 @@ describe('CountdownTimerService / 计时与落库', () => {
 
     expect(countdown.isActive()).toBe(false);
     expect(history.getCountdownSessions()).toHaveLength(0);
+  });
+});
+
+describe('computeCountdownFlowState / 方案流程图进度与时间端点', () => {
+  it('空闲时起点为现在，终点按总时长预览，进度为 0', () => {
+    const { clock, store } = setup();
+    const plan = buildCountdownPlan(config({ mode: 'pomodoro', focusMinutes: 25, breakMinutes: 5 }));
+    const now = clock.now();
+    const flow = computeCountdownFlowState(plan, store.getState().countdown, now);
+
+    expect(flow.active).toBe(false);
+    expect(flow.startMs).toBe(now);
+    expect(flow.finishMs).toBe(now + 1800 * 1000);
+    expect(flow.progressPct).toBe(0);
+    expect(flow.completed).toBe(false);
+  });
+
+  it('开始后锁定开始时间不刷新，进度随净计时推进', () => {
+    const { clock, store, countdown } = setup();
+    const plan = buildCountdownPlan(config({ downMinutes: 20 }));
+    const startedAtMs = clock.now();
+    countdown.start(plan);
+
+    clock.advanceSeconds(300); // 5 min of 20 min = 25%
+    const flow = computeCountdownFlowState(plan, store.getState().countdown, clock.now());
+
+    expect(flow.active).toBe(true);
+    expect(flow.status).toBe('running');
+    expect(flow.startMs).toBe(startedAtMs);
+    expect(flow.finishMs).toBe(startedAtMs + 1200 * 1000);
+    expect(flow.progressPct).toBeCloseTo(25, 2);
+  });
+
+  it('暂停不计入进度且暂停期间预计结束时间保持冻结，继续计时后刷新预计结束时间', () => {
+    const { clock, store, countdown } = setup();
+    const plan = buildCountdownPlan(config({ downMinutes: 20 }));
+    const startedAtMs = clock.now();
+    countdown.start(plan);
+
+    clock.advanceSeconds(300); // 5 min elapsed (25%)
+    countdown.pause();
+
+    // 暂停 10 分钟期间：开始时间不变、进度不动、预计完成时间仍冻结在旧值
+    clock.advanceSeconds(600);
+    const whilePaused = computeCountdownFlowState(plan, store.getState().countdown, clock.now());
+    expect(whilePaused.status).toBe('paused');
+    expect(whilePaused.startMs).toBe(startedAtMs);
+    expect(whilePaused.progressPct).toBeCloseTo(25, 2);
+    expect(whilePaused.finishMs).toBe(startedAtMs + 1200 * 1000);
+
+    // 继续计时后：开始时间仍固定，预计完成时间顺延 10 分钟，进度从 25% 继续走
+    countdown.resume();
+    const rightAfterResume = computeCountdownFlowState(plan, store.getState().countdown, clock.now());
+    expect(rightAfterResume.status).toBe('running');
+    expect(rightAfterResume.startMs).toBe(startedAtMs);
+    expect(rightAfterResume.finishMs).toBe(startedAtMs + (1200 + 600) * 1000);
+    expect(rightAfterResume.progressPct).toBeCloseTo(25, 2);
+
+    clock.advanceSeconds(300); // 10 min net elapsed (50%)
+    const afterRunningMore = computeCountdownFlowState(plan, store.getState().countdown, clock.now());
+    expect(afterRunningMore.startMs).toBe(startedAtMs);
+    expect(afterRunningMore.finishMs).toBe(startedAtMs + (1200 + 600) * 1000);
+    expect(afterRunningMore.progressPct).toBeCloseTo(50, 2);
+  });
+
+  it('跳过本段后进度对齐到下一段列宽起点，预计完成时间相应提前', () => {
+    const { clock, store, countdown } = setup();
+    const plan = buildCountdownPlan(config({ mode: 'pomodoro', focusMinutes: 25, breakMinutes: 5 }));
+    const startedAtMs = clock.now();
+    countdown.start(plan);
+
+    clock.advanceSeconds(300); // 5 min into 25-min focus
+    countdown.skipPhase(); // skips remaining 20 min (1200s)
+
+    const spans = computePhaseColumnSpans(plan);
+    const expectedPct = (spans[0]! / (spans[0]! + spans[1]!)) * 100;
+    const flow = computeCountdownFlowState(plan, store.getState().countdown, clock.now());
+
+    expect(flow.startMs).toBe(startedAtMs);
+    expect(flow.finishMs).toBe(startedAtMs + (300 + 300) * 1000);
+    expect(flow.progressPct).toBeCloseTo(expectedPct, 2);
+  });
+
+  it('带毫秒偏移跳段后立即进入下一段，暂停中跳过最后一段也能立即完赛', async () => {
+    const { clock, countdown } = setup();
+    const plan = buildCountdownPlan(config({ mode: 'pomodoro', focusMinutes: 25, breakMinutes: 5 }));
+    countdown.start(plan);
+
+    // 停在非整秒处（2.5 秒）跳过第一段，position 必须立刻落到第 2 段而不是停在第 1 段
+    clock.advance(2500);
+    expect(countdown.skipPhase()).toBe(true);
+    const nextPos = countdown.position();
+    expect(nextPos?.index).toBe(1);
+    expect(nextPos?.remaining).toBe(300);
+    expect(nextPos?.completed).toBe(false);
+
+    // 暂停后再跳过最后一段，即使暂停不推进时钟也必须立刻判完赛
+    clock.advance(1250);
+    countdown.pause();
+    clock.advanceSeconds(60);
+    expect(countdown.skipPhase()).toBe(true);
+    expect(countdown.isComplete()).toBe(true);
+
+    const saved = await countdown.stop('done');
+    expect(saved?.completed).toBe(true);
+    expect(saved?.durationMs).toBe(3750);
+    expect(saved?.pauses).toHaveLength(1);
+  });
+
+  it('打标记保留毫秒精度 / flag preserves millisecond precision in state and saved session', async () => {
+    const { clock, countdown } = setup();
+    const plan = buildCountdownPlan(config({ downMinutes: 10 }));
+    countdown.start(plan);
+
+    clock.advance(1540);
+    const mark = countdown.flag('point-1');
+    expect(mark?.atMs).toBe(1540);
+    expect(countdown.flags()[0]?.atMs).toBe(1540);
+
+    const saved = await countdown.stop('');
+    expect(saved?.flags[0]?.atMs).toBe(1540);
   });
 });

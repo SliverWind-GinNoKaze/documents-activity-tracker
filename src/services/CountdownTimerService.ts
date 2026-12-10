@@ -22,7 +22,11 @@ import {
   type CountdownPosition,
 } from '../core/countdown';
 import type { Logger } from '../core/logger';
-import { selectCountdownElapsedMs, selectCountdownElapsedSeconds } from '../core/selectors';
+import {
+  selectCountdownEffectiveSeconds,
+  selectCountdownElapsedMs,
+  selectCountdownElapsedSeconds,
+} from '../core/selectors';
 import { formatLocalFull, parseSessionStartTime } from '../core/time';
 import type {
   CountdownPlan,
@@ -88,10 +92,10 @@ export class CountdownTimerService {
     if (state.countdown.status === MANUAL_STATUS.IDLE) return null;
     const plan = state.countdown.plan;
     if (!plan) return null;
-    //  跳过的只是本段剩余的等待：定位用有效时间，实际时长仍由已过时间决定
-    //  Skipping removes only the phase's remaining wait: location uses effective time while the
-    //  recorded duration still comes from real elapsed time.
-    return locatePhase(plan, this.elapsedSeconds() + (state.countdown.skippedSeconds ?? 0));
+    //  跳过的只是本段剩余的等待：定位用含小数的有效时间，实际时长仍由已过时间决定
+    //  Skipping removes only the phase's remaining wait: location uses fractional effective time
+    //  while the recorded duration still comes from real elapsed time.
+    return locatePhase(plan, selectCountdownEffectiveSeconds(state, this.deps.clock.now()));
   }
 
   /**
@@ -109,12 +113,13 @@ export class CountdownTimerService {
   skipPhase(): boolean {
     try {
       const state = this.deps.store.getState();
-      if (state.countdown.status === MANUAL_STATUS.IDLE) return false;
-      const position = this.position();
-      if (!position || position.completed) return false;
-      const effectiveSeconds = this.elapsedMs() / 1000 + this.deps.store.getState().countdown.skippedSeconds;
-      const seconds = Math.max(0, position.remaining - (effectiveSeconds - Math.floor(effectiveSeconds)));
-      if (seconds === 0) return false;
+      if (state.countdown.status === MANUAL_STATUS.IDLE || !state.countdown.plan) return false;
+      const effectiveSeconds = selectCountdownEffectiveSeconds(state, this.deps.clock.now());
+      const position = locatePhase(state.countdown.plan, effectiveSeconds);
+      if (position.completed) return false;
+      const phaseEnd = position.elapsed + position.remaining;
+      const seconds = Math.max(0, phaseEnd - effectiveSeconds);
+      if (seconds <= 0) return false;
       this.deps.store.dispatch({ type: ActionTypes.COUNTDOWN_SKIP, payload: { seconds } });
       return true;
     } catch (error) {
@@ -169,6 +174,7 @@ export class CountdownTimerService {
         type: ActionTypes.COUNTDOWN_FLAG,
         payload: {
           atSeconds: mark.atSeconds,
+          atMs: mark.atMs,
           atTime: mark.atTime,
           label,
           phase: mark.phase ?? 1,
@@ -239,13 +245,14 @@ export class CountdownTimerService {
       // 从尾部扣除超出的活动时间，并跨过暂停段。 / Remove excess active time from the tail, crossing pauses.
       let endMs = this.deps.clock.now();
       let excess = durationMs - actualMs;
-      if (position.completed) {
+      if (position.completed && excess > 0) {
         const ranges = pauses.flatMap(pause => {
           const from = parseSessionStartTime(pause.from)?.getTime();
           const to = parseSessionStartTime(pause.to)?.getTime();
           return from !== undefined && to !== undefined && to > from ? [{ from, to }] : [];
         }).sort((a, b) => b.to - a.to);
         for (const pause of ranges) {
+          if (excess <= 0) break;
           const activeTail = Math.max(0, endMs - pause.to);
           if (excess < activeTail) break;
           excess -= activeTail;

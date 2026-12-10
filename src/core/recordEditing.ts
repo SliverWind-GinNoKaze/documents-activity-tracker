@@ -216,7 +216,7 @@ export function parseRecordEdit(payload: string): RecordEdit {
         return { ...metadata, kind: 'countdown', session: { ...session, mode: session.mode, plannedSeconds: session.plannedSeconds,
           completed: session.completed, phases: phases.map((phase: unknown) => {
             if (!isObject(phase) || typeof phase.seconds !== 'number' || (phase.kind !== 'focus' && phase.kind !== 'break' && phase.kind !== 'segment')) throw new Error('倒计时更正阶段无效。');
-            return { kind: phase.kind, seconds: phase.seconds };
+            return { kind: phase.kind, seconds: phase.seconds, ...(typeof phase.name === 'string' ? { name: phase.name } : {}) };
           }) } };
       }
     }

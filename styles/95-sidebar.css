@@ -355,6 +355,7 @@
  * variable, so light and dark follow automatically.
  */
 .rtt-cd-flow {
+    position: relative;
     margin: var(--size-4-1) 0;
     min-height: 1px;
     --pele-bg: transparent;
@@ -370,8 +371,110 @@
 }
 
 .rtt-cd-flow svg {
+    display: block;
     max-width: 100%;
     height: auto;
+}
+
+/* 方案进度走向叠加层：空闲隐藏，运行中推进并带流向提示，暂停冻结
+   Plan progress overlay: hidden while idle, advances with directional flow while running, freezes on pause. */
+.rtt-cd-flow-progress {
+    display: none;
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+}
+
+.rtt-cd-flow.is-active .rtt-cd-flow-progress {
+    display: block;
+}
+
+.rtt-cd-flow-elapsed {
+    position: absolute;
+    top: 2px;
+    bottom: 2px;
+    left: 0;
+    width: var(--rtt-cd-progress, 0%);
+    border-radius: var(--radius-s) 0 0 var(--radius-s);
+    background: color-mix(in srgb, var(--background-primary) 52%, transparent);
+    overflow: hidden;
+    transition: width 0.35s linear;
+}
+
+.rtt-cd-flow-elapsed::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 3px;
+    background: linear-gradient(
+        90deg,
+        transparent 0%,
+        color-mix(in srgb, var(--text-normal) 72%, transparent) 50%,
+        transparent 100%
+    );
+    background-size: 44px 100%;
+    animation: rtt-cd-flow-move 1.4s linear infinite;
+}
+
+.rtt-cd-flow.is-paused .rtt-cd-flow-elapsed::after,
+.rtt-cd-flow.is-completed .rtt-cd-flow-elapsed::after {
+    animation-play-state: paused;
+    opacity: 0.35;
+}
+
+.rtt-cd-flow-cursor {
+    position: absolute;
+    top: 1px;
+    bottom: 1px;
+    left: var(--rtt-cd-progress, 0%);
+    width: 2px;
+    transform: translateX(-1px);
+    background: var(--text-normal);
+    box-shadow: 0 0 0 1px var(--background-primary);
+    transition: left 0.35s linear;
+}
+
+.rtt-cd-flow-cursor::after {
+    content: '';
+    position: absolute;
+    top: 50%;
+    left: 2px;
+    transform: translateY(-50%);
+    width: 0;
+    height: 0;
+    border-top: 4px solid transparent;
+    border-bottom: 4px solid transparent;
+    border-left: 5px solid var(--text-normal);
+}
+
+.rtt-cd-flow.is-paused .rtt-cd-flow-cursor {
+    background: var(--color-orange);
+}
+
+.rtt-cd-flow.is-paused .rtt-cd-flow-cursor::after {
+    border-left-color: var(--color-orange);
+}
+
+.rtt-cd-flow.is-completed .rtt-cd-flow-cursor::after {
+    display: none;
+}
+
+@keyframes rtt-cd-flow-move {
+    from { background-position: 0 0; }
+    to { background-position: 44px 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .rtt-cd-flow-elapsed,
+    .rtt-cd-flow-cursor {
+        transition: none;
+    }
+
+    .rtt-cd-flow-elapsed::after {
+        animation: none;
+    }
 }
 
 /* 一行色块时间轴：块内只放轮数/段号，名称与时长交给下方图例
@@ -751,6 +854,24 @@ body.is-mobile .rtt-live-task-actions .rtt-icon-btn { width: 28px; height: 28px;
    Manual stretches are green, matching the overview's "manual" category */
 .rtt-hm-seg.rtt-hm-manual {
     background: var(--color-green);
+}
+
+/* 倒计时时段统一用橙色，与总看板里"倒计时"同色；暂停覆盖层改用斜纹以免与橙底融成一片
+   Countdown stretches are orange, matching the overview; pause overlays use stripes for contrast */
+.rtt-hm-seg.rtt-hm-countdown {
+    background: var(--color-orange);
+}
+
+.rtt-cd-heatmap .rtt-hm-pause-block {
+    background: repeating-linear-gradient(
+        135deg,
+        var(--background-primary),
+        var(--background-primary) 2px,
+        var(--color-orange) 2px,
+        var(--color-orange) 4px
+    );
+    opacity: 0.85;
+    z-index: 2;
 }
 
 /* 不能点击的行不该有手型光标 / a row that cannot be clicked must not show a pointer */
@@ -2654,3 +2775,91 @@ body:not(.is-mobile) .view-content.is-overview.is-wide .rtt-stats-bar.is-dense >
     font-size: var(--font-ui-smaller);
     margin-left: var(--size-2-1);
 }
+
+/* 阶段条与分类导航 / Phase bars and category navigation. */
+.rtt-panel-head > .rtt-panel-tabs { justify-content: flex-start; overflow-x: auto; flex-wrap: nowrap; }
+.rtt-panel-tabs .rtt-panel-tab { position: relative; background: transparent; box-shadow: none; border: 0; flex: none; }
+.rtt-panel-tabs .rtt-panel-tab.is-active { background: transparent; }
+.rtt-panel-tab.is-active::after { content: ''; position: absolute; inset: auto 0 0; border-bottom: 3px solid var(--interactive-accent); }
+.rtt-panel-tabs[data-labels="never"] .rtt-panel-tab-label,
+.rtt-panel-tabs[data-labels="held"]:not(.is-held) .rtt-panel-tab:not(:hover):not(:focus-visible) .rtt-panel-tab-label,
+.rtt-panel-tabs[data-labels="selected"] .rtt-panel-tab:not(.is-active) .rtt-panel-tab-label,
+.rtt-panel-tabs[data-labels="interactive"]:not(.is-held) .rtt-panel-tab:not(.is-active):not(:hover):not(:focus-visible) .rtt-panel-tab-label { display: none; }
+.rtt-timer-caption { color: var(--text-muted); font-size: var(--font-smallest); text-align: center; margin-block: 8px; }
+.rtt-focus-main > .rtt-phase-flow { max-width: 850px; }
+
+/* 返回入口沿用原生 ExtraButtonComponent / Native back control before the heading. */
+.rtt-settings-heading .setting-item-control { order: -1; flex: 0 0 auto; margin-inline-end: var(--size-4-2); }
+
+/* 缩小过程条，短时长独立显示 / Compact phase bars and readable short durations. */
+.rtt-phase-drag { cursor: grab; touch-action: none; -webkit-user-select: none; user-select: none; }
+.is-reordering .rtt-phase-drag { cursor: grabbing; }
+.is-dragging { opacity: .65; }
+.is-drop-target { outline: 2px dashed var(--interactive-accent); outline-offset: 3px; }
+
+/* 细阶段条、统一时长行与进度探针 / Thin phase bars, shared duration rows and a progress probe. */
+.rtt-phase-flow { --phase-height: 12px; --phase-check-size: 14px; display: flex; gap: 4px; width: 100%; margin-block: 28px 16px; align-items: start; position: relative; }
+.rtt-phase-cell { flex: var(--phase-weight) 1 0; min-width: 0; position: relative; }
+.rtt-phase-cell .rtt-phase-bar { outline: none; box-shadow: none; position: relative; height: var(--phase-height); border: 0; border-radius: 3px; overflow: hidden; }
+.rtt-phase-bar::before, .rtt-phase-bar::after { content: ''; position: absolute; inset: 0; background: var(--phase-color); }
+.rtt-phase-bar::before { opacity: .3; }
+.rtt-phase-bar::after { background: var(--rtt-phase-completed-color, var(--color-green)); right: auto; width: var(--phase-progress, 0%); }
+.rtt-phase-meta { display: grid; grid-template-rows: 17px var(--phase-check-size); justify-items: center; align-items: center; gap: 5px; margin-top: 6px; }
+.rtt-phase-duration { font-size: 14px; line-height: 1.2; white-space: nowrap; width: max-content; text-box: trim-both cap alphabetic; color: var(--text-normal); }
+.rtt-phase-probe { display: none; position: absolute; left: var(--phase-probe-x, 0px); top: 0; bottom: 0; width: var(--phase-check-size); transform: translateX(-50%); flex-direction: column; align-items: center; pointer-events: none; color: var(--interactive-accent); }
+.rtt-phase-flow.is-active .rtt-phase-probe { display: flex; }
+.rtt-phase-probe-line { flex: 1; width: 2px; background: currentColor; position: relative; }
+/* 接到 Lucide 三角形内部的尖端 / Bridge the SVG viewBox padding to the triangle tip. */
+.rtt-phase-probe-line::after { content: ''; position: absolute; top: 100%; left: 0; width: 100%; height: 3px; background: currentColor; }
+.rtt-phase-probe-tip { height: var(--phase-check-size); display: flex; }
+.rtt-phase-probe-tip svg { width: var(--phase-check-size); height: var(--phase-check-size); fill: currentColor; }
+.rtt-phase-accessible-progress { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
+.rtt-phase-flow .rtt-phase-drag { position: absolute; inset: -22px auto auto 0; height: 20px; }
+.rtt-phase-cell:has(.rtt-phase-drag:focus-visible) { outline: 2px solid var(--interactive-accent); }
+
+/* 周期标注独立于色条 / Phase captions remain separate from proportional bars. */
+.rtt-phase-captions { display: flex; flex-wrap: wrap; gap: 8px; width: 100%; max-width: 850px; }
+.rtt-phase-caption { --phase-surface: var(--phase-color); --phase-text-surface: var(--phase-surface); position: relative; isolation: isolate; flex: var(--caption-weight, 1) 1 0; min-inline-size: min(100%, 100px); max-inline-size: 100%; display: flex; gap: 8px; align-items: center; padding: 10px; border-radius: 6px; background: transparent; color: var(--text-normal); }
+.rtt-phase-number { font-size: 32px; line-height: 1; flex: none; }
+.rtt-phase-caption-body { min-width: 0; display: flex; flex-direction: column; justify-content: center; gap: 1px; }
+.rtt-phase-name { overflow-wrap: anywhere; font-weight: 600; line-height: 1.15; }
+.rtt-phase-caption-time { font-size: 13px; margin-top: 0; line-height: 1.15; }
+@supports (color: color(from red xyz x y z)) and (opacity: sign(1)) {
+  .rtt-phase-caption { --ink: max(0, sign(var(--rtt-phase-light-text-threshold, .32) - y)); color: color(from var(--phase-text-surface) xyz calc(var(--ink) * .9505) var(--ink) calc(var(--ink) * 1.089)); }
+}
+
+.rtt-named-phase .setting-item-control { flex-wrap: wrap; }
+.rtt-phase-units { display: flex; gap: 6px; }
+.rtt-phase-unit { display: flex; flex-direction: column; gap: 4px; }
+.rtt-phase-unit input { width: 64px; }
+
+.rtt-phase-plan-visual { width: 100%; max-width: 850px; }
+
+/* 已完成颜色可由主题覆盖，阶段强调色避开绿/黄绿/青色 / Themeable completion color; accents avoid nearby hues. */
+.rtt-phase-caption.is-done { --phase-surface: var(--rtt-phase-completed-color, var(--color-green)); }
+
+/* 完成图标只在卡片内靠右居中，底行仅保留探针 / Checks live at card right-center; bottom row keeps only the probe. */
+.rtt-phase-caption:is(.is-done, .is-current) { padding-inline-end: 36px; min-inline-size: min(100%, 124px); }
+.rtt-phase-caption-check { display: none; position: absolute; inset-inline-end: 10px; top: 50%; transform: translateY(-50%); color: currentColor; }
+.rtt-phase-caption.is-done .rtt-phase-caption-check { display: flex; }
+.rtt-phase-caption-check svg { width: 16px; height: 16px; }
+
+/* 卡片运行状态复用圆环图标与动画 / Reuse ring icons and motion for the active phase card. */
+.rtt-phase-caption-live { color: inherit; display: none; position: absolute; inset-inline-end: 10px; top: 50%; transform: translateY(-50%); }
+.rtt-phase-caption.is-current .rtt-phase-caption-live { display: flex; }
+.rtt-phase-caption .rtt-phase-caption-live .rtt-state-icon { color: inherit; }
+.rtt-phase-caption-live .rtt-state-icon svg { width: 16px; height: 16px; }
+
+/* 单独动画背景，文字和状态保持可读 / Animate only the background, keeping content readable. */
+.rtt-phase-caption::before { content: ''; position: absolute; inset: 0; z-index: -1; border-radius: inherit; background: var(--phase-surface); }
+.rtt-phase-caption.is-future { --phase-text-surface: color-mix(in srgb, var(--phase-surface) 30%, var(--background-primary)); }
+.rtt-phase-caption.is-future::before { opacity: .3; }
+.rtt-phase-caption.is-current.is-running::before { animation: rtt-phase-background-pulse .9s ease-in-out infinite alternate; }
+@keyframes rtt-phase-background-pulse { from { filter: brightness(1); } to { filter: brightness(.7); } }
+@media (prefers-reduced-motion: reduce) { .rtt-phase-caption.is-current.is-running::before { animation: none; } }
+
+/* 状态图标各层同步文字颜色 / Keep the full status icon inheritance chain in sync with card text. */
+.rtt-phase-caption :is(.rtt-phase-caption-live, .rtt-phase-caption-check) svg { color: inherit; stroke: currentColor; }
+/* 全屏状态图标随圆环文字缩放，不影响周期卡片 / Scale fullscreen ring state icons with text, without changing phase cards. */
+.rtt-focus-overlay .rtt-stopwatch .rtt-state-icon { width: .75em; height: .75em; flex: 0 0 .75em; }
+.rtt-focus-overlay .rtt-stopwatch .rtt-state-icon svg { width: 100%; height: 100%; flex: none; }

@@ -17,6 +17,8 @@ import type { PluginSettings } from './types';
  * choice, never a surprise after an upgrade.
  */
 export const DEFAULT_SETTINGS: PluginSettings = {
+  panelLabelMode: 'always',
+  countdownFocusFlow: true,
   filterMode: 'blacklist',
   filterPatterns: '',
   //  空闲判定默认关：它是一套需要用户主动开启的机制，不该替所有人决定"多久算走神"。
@@ -94,6 +96,10 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   countdownBreakMinutes: 5,
   countdownCycles: 4,
   countdownRepeat: false,
+  countdownPhases: [],
+  countdownPresets: [],
+  countdownBaseNames: { down: '', focus: '', break: '' },
+  countdownBaseSeconds: { down: 0, focus: 0, break: 0 },
   countdownIntervals: [25, 5, 25],
   //  收尾备注默认不问：跑完直接保存，想要备注的人自己打开
   //  No note prompt by default: the run saves itself, and whoever wants a note turns it on

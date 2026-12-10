@@ -188,6 +188,16 @@ export function selectCountdownElapsedMs(state: TimerState, nowMs: number): numb
   return Math.max(0, nowMs - startTimestamp - pausedMs - ongoingPause);
 }
 
+/**
+ * 倒计时用于定位分段的有效秒数（含小数与跳段偏移）/ effective countdown seconds for phase location (fractional + skip offset).
+ *
+ * 必须在加完跳段偏移后再向下取整：若先对净秒取整再加带小数的 `skippedSeconds`，跳段瞬间会差不到 1 秒而停在旧段。
+ * Must sum fractional elapsed and `skippedSeconds` before flooring: flooring elapsed first leaves a fractional skip short of the next phase boundary.
+ */
+export function selectCountdownEffectiveSeconds(state: TimerState, nowMs: number): number {
+  return selectCountdownElapsedMs(state, nowMs) / 1000 + Math.max(0, state.countdown.skippedSeconds ?? 0);
+}
+
 export function selectCountdownIsIdle(state: TimerState): boolean {
   return state.countdown.status === MANUAL_STATUS.IDLE;
 }
