@@ -18,6 +18,7 @@
  * L0 module: depends only on constants, types and time; no window/document/localStorage.
  */
 
+import { silentLogger } from './logger';
 import {
   ActionTypes,
   MANUAL_STATUS,
@@ -59,10 +60,7 @@ export const systemDeps: ReducerDeps = {
   now: () => Date.now(),
   nowFull: nowFullStr,
   today: todayStr,
-  log: {
-    warn: (message, ...args) => console.warn(message, ...args),
-    info: (message, ...args) => console.log(message, ...args),
-  },
+  log: silentLogger,
 };
 
 /**
@@ -371,6 +369,7 @@ export function createTimerReducer(deps: ReducerDeps) {
           ...state,
           manual: {
             status: MANUAL_STATUS.RUNNING,
+            sessionId: action.payload?.sessionId,
             startTimestamp: deps.now(),
             startedAt: deps.nowFull(),
             pausedMs: 0,
@@ -395,6 +394,7 @@ export function createTimerReducer(deps: ReducerDeps) {
           ...state,
           manual: {
             status: MANUAL_STATUS.PAUSED,
+            sessionId: action.payload.sessionId,
             startTimestamp,
             startedAt,
             pausedMs,
@@ -524,6 +524,7 @@ export function createTimerReducer(deps: ReducerDeps) {
           countdown: {
             ...createIdleCountdownState(),
             status: MANUAL_STATUS.RUNNING,
+            sessionId: action.payload.sessionId,
             startTimestamp: deps.now(),
             startedAt: deps.nowFull(),
             plan: action.payload.plan,
@@ -542,6 +543,7 @@ export function createTimerReducer(deps: ReducerDeps) {
           ...state,
           countdown: {
             status: MANUAL_STATUS.PAUSED,
+            sessionId: action.payload.sessionId,
             startTimestamp,
             startedAt,
             pausedMs,

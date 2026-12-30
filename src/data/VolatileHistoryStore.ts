@@ -55,7 +55,7 @@ export class VolatileHistoryStore implements HistoryStore {
       sourceFingerprint = session ? sessionFingerprint(session) : undefined;
     } else {
       const visit = buildVisits(this.events, edit.visit.originalFrom, edit.visit.originalTo, true).find(saved => saved.target === edit.visit.target);
-      sourceFingerprint = visit ? visitSourceFingerprint(this.events, edit.visit.target, edit.visit.originalFrom, edit.visit.originalTo) : undefined;
+      sourceFingerprint = visit ? visitSourceFingerprint(this.events, edit.visit.target, edit.visit.originalFrom, edit.visit.originalTo, edit.visit.sourceDevice) : undefined;
     }
     assertEditCurrent(edit, this.edits, sourceFingerprint);
     this.edits.push(structuredClone(edit));
@@ -167,7 +167,7 @@ export class VolatileHistoryStore implements HistoryStore {
   updateManualSessionNote(id: string, note: string): boolean {
     const index = this.manual.findIndex((session) => session.id === id);
     if (index < 0) return false;
-    this.manual[index] = { ...this.manual[index]!, note };
+    this.manual[index] = { ...this.manual[index], note };
     this.revision++;
     return true;
   }

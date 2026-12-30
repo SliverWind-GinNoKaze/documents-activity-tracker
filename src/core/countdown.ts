@@ -345,7 +345,7 @@ export function computeCountdownFlowState(
     let cursorSeconds = 0;
     let cursorCols = 0;
     for (let index = 0; index < plan.phases.length; index++) {
-      const phaseSeconds = plan.phases[index]!.seconds;
+      const phaseSeconds = plan.phases[index].seconds;
       const span = spans[index] ?? 1;
       const endSeconds = cursorSeconds + phaseSeconds;
       if (effectiveElapsed < endSeconds) {

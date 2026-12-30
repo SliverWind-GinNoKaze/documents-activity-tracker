@@ -20,7 +20,7 @@ export interface Logger {
 /** The default logger, writing to the console. */
 export const consoleLogger: Logger = {
   warn: (message, ...args) => console.warn(message, ...args),
-  info: (message, ...args) => console.log(message, ...args),
+  info: (message, ...args) => console.debug(message, ...args),
 };
 
 /**

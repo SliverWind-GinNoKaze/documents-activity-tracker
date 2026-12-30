@@ -73,19 +73,12 @@ export class ReadTimeStore {
    * Load everything into memory, migrating if needed.
    */
   async load(): Promise<LoadResult> {
-    let raw: unknown = null;
-
-    try {
-      if (this.customPath) {
-        raw = JSON.parse(await this.adapter.read(this.customPath));
-      } else {
-        raw = await this.adapter.loadData();
-      }
-    } catch (error) {
-
-      //  Absent file, first run, or corrupt JSON all fall back to an empty cache
-      console.warn('[RTT][store] 数据加载失败，使用空缓存 / load failed, using empty cache:', error);
-      raw = null;
+    // 仅缺少文件时创建空缓存，读取或解析失败不得覆盖原文件 / Only a missing file is a fresh start.
+    const raw: unknown = this.customPath
+      ? await this.adapter.exists(this.customPath) ? JSON.parse(await this.adapter.read(this.customPath)) : null
+      : await this.adapter.loadData();
+    if (raw != null && (typeof raw !== 'object' || Array.isArray(raw))) {
+      throw new Error('历史数据无效 / Invalid history data');
     }
 
     let cache: HistoryCache;
@@ -121,52 +114,36 @@ export class ReadTimeStore {
 
     this.cache = cache;
     this.loaded = true;
-
-    if (migration) await this.save();
+    if (migration) {
+      try { await this.save(); }
+      catch (error) { this.loaded = false; throw error; }
+    }
 
     return { cache: this.cache, migration, backupPath };
   }
 
   /** Write a timestamped backup before migrating. */
-  private async writeBackup(cache: HistoryCache): Promise<string | null> {
-    const base =
-      this.customPath ||
-      '.obsidian/plugins/documents-activity-tracker/data.json';
+  private async writeBackup(cache: HistoryCache): Promise<string> {
+    const base = this.customPath || (this.adapter.pluginDir && this.adapter.pluginDir + '/data.json');
+    if (!base) throw new Error('无法定位备份目录 / Missing plugin directory');
     const backupPath = `${base}.backup-v2-${Date.now()}`;
-    try {
-      await this.adapter.write(backupPath, JSON.stringify(cache, null, 2));
-      console.log('[RTT][store] 已备份 / backed up to:', backupPath);
-      return backupPath;
-    } catch (error) {
-
-      //  A failed backup must not block migration, but it must be visible
-      console.error('[RTT][store] 备份失败 / backup failed:', error);
-      return null;
-    }
+    await this.adapter.write(backupPath, JSON.stringify(cache, null, 2));
+    return backupPath;
   }
 
-  /**
-   * Persist to disk.
-   * Serialised through a write queue; errors are swallowed so later writes still queue.
-   */
+  /** 当前调用收到写入错误，后续写入仍可继续 / Report failures to callers without poisoning the queue. */
   async save(): Promise<void> {
-    if (!this.loaded && !this.cache) return;
-
+    if (!this.loaded) return;
+    const path = this.customPath;
+    const cache = this.cache;
     const pending = this.writeQueue.then(async () => {
-      try {
-        const json = JSON.stringify(this.cache, null, 2);
-        if (this.customPath) {
-          await this.adapter.write(this.customPath, json);
-        } else {
-          await this.adapter.saveData(this.cache);
-        }
-      } catch (error) {
-        console.error('[RTT][store] 数据写入失败 / write failed:', error);
-      }
+      if (path) await this.adapter.write(path, JSON.stringify(cache, null, 2));
+      else await this.adapter.saveData(cache);
     });
-
-    this.writeQueue = pending.catch(() => {});
-    await pending.catch(() => {});
+    this.writeQueue = pending.catch((error: unknown) => {
+      console.error('[RTT][store] 数据写入失败 / write failed:', error);
+    });
+    await pending;
   }
 
   //  ==========================================================================
@@ -226,8 +203,8 @@ export class ReadTimeStore {
     let inactiveTime = 0;
 
     for (let i = 0; i < events.length - 1; i++) {
-      const curr = events[i]!;
-      const next = events[i + 1]!;
+      const curr = events[i];
+      const next = events[i + 1];
       const duration =
         (new Date(next.time).getTime() - new Date(curr.time).getTime()) / 1000;
 
@@ -285,7 +262,7 @@ export class ReadTimeStore {
         lastReadAt: '',
       };
     }
-    const record = this.cache.records[filePath]!;
+    const record = this.cache.records[filePath];
     record.totalReadTime = (record.totalReadTime || 0) + data.activeSeconds;
     record.lastReadAt = data.lastReadAt;
   }
@@ -294,7 +271,7 @@ export class ReadTimeStore {
   async upsertRecord(filePath: string, data: Partial<RecordEntry>): Promise<void> {
     try {
       if (!this.loaded) await this.load();
-      this.cache.records[filePath] = { ...this.cache.records[filePath], ...data } as RecordEntry;
+      this.cache.records[filePath] = { ...this.cache.records[filePath], ...data };
       await this.save();
     } catch (error) {
       console.error(`[RTT][store] upsertRecord 失败 / failed (${filePath}):`, error);
@@ -309,7 +286,6 @@ export class ReadTimeStore {
       if (this.cache.records[filePath]) {
         delete this.cache.records[filePath];
         await this.save();
-        console.log(`[RTT][store] 已删除记录 / record deleted: ${filePath}`);
       }
     } catch (error) {
       console.error(`[RTT][store] deleteRecord 失败 / failed (${filePath}):`, error);

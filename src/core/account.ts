@@ -96,6 +96,8 @@ export interface AccountInput {
  * Rebuilds only when the revision moves; otherwise hands back the same object.
  */
 export class RecordsCache {
+  /** 手动刷新时放弃派生缓存 / Drop derived data on an explicit refresh. */
+  invalidate(): void { this.revision = -1; }
   private revision = -1;
   private cached: Record<string, FileRecord> = {};
 
@@ -177,30 +179,87 @@ export function accountIntervals(input: AccountInput): OverviewInterval[] {
  * most expensive step of the per-second refresh.
  */
 const documentIntervalMemo = new WeakMap<Record<string, FileRecord>, OverviewInterval[]>();
+interface DayBucketedIntervals {
+  byDay: Map<number, OverviewInterval[]>;
+  multiDay: OverviewInterval[];
+}
+const documentBucketMemo = new WeakMap<Record<string, FileRecord>, DayBucketedIntervals>();
+const manualIntervalMemo = new WeakMap<readonly ManualSession[], OverviewInterval[]>();
+const countdownIntervalMemo = new WeakMap<readonly CountdownSession[], OverviewInterval[]>();
+
+// 未改动的文件沿用时间线引用。 / Reuse parsed intervals for unchanged records.
+const noteMemo = new WeakMap<FileRecord, OverviewInterval[]>();
+const viewMemo = new WeakMap<FileRecord, OverviewInterval[]>();
 
 function documentIntervalsFor(records: Record<string, FileRecord>): OverviewInterval[] {
   const cached = documentIntervalMemo.get(records);
   if (cached) return cached;
 
-  const entries = Object.entries(records);
-  const noteTimelines = entries
-    .filter(([key]) => !isPluginViewKey(key))
-    .map(([, record]) => record.readTimeLine);
-  const viewTimelines = entries
-    .filter(([key]) => isPluginViewKey(key))
-    .map(([, record]) => record.readTimeLine);
-
-  const built = [
-    ...documentIntervals(noteTimelines, { includePaused: true, includeUnfocused: true, includeIdle: true }),
-    ...documentIntervals(viewTimelines, {
-      includePaused: true,
-      includeUnfocused: true,
-      includeIdle: true,
-      source: 'view' as const,
-    }),
-  ];
+  const notes: OverviewInterval[] = [];
+  const views: OverviewInterval[] = [];
+  for (const [key, record] of Object.entries(records)) {
+    const view = isPluginViewKey(key);
+    const memo = view ? viewMemo : noteMemo;
+    let intervals = memo.get(record);
+    if (!intervals) {
+      intervals = documentIntervals([record.readTimeLine], {
+        includePaused: true, includeUnfocused: true, includeIdle: true,
+        source: view ? 'view' : 'document',
+      });
+      memo.set(record, intervals);
+    }
+    const target = view ? views : notes;
+    for (const interval of intervals) target.push(interval);
+  }
+  const built = notes.concat(views);
   documentIntervalMemo.set(records, built);
   return built;
+}
+
+/** 按自然日索引文档区间，日/周查询只触碰窗口内的桶 / Index document intervals by day so day/week queries skip unrelated history. */
+function documentBucketsFor(records: Record<string, FileRecord>): DayBucketedIntervals {
+  const cached = documentBucketMemo.get(records);
+  if (cached) return cached;
+
+  const byDay = new Map<number, OverviewInterval[]>();
+  const multiDay: OverviewInterval[] = [];
+  for (const interval of documentIntervalsFor(records)) {
+    const firstDay = Math.floor(interval.startAbs / MINUTES_PER_DAY);
+    const lastDay = Math.ceil(interval.endAbs / MINUTES_PER_DAY) - 1;
+    if (lastDay - firstDay > 14) {
+      multiDay.push(interval);
+      continue;
+    }
+    for (let day = firstDay; day <= lastDay; day++) {
+      let bucket = byDay.get(day);
+      if (!bucket) {
+        bucket = [];
+        byDay.set(day, bucket);
+      }
+      bucket.push(interval);
+    }
+  }
+  const index: DayBucketedIntervals = { byDay, multiDay };
+  documentBucketMemo.set(records, index);
+  return index;
+}
+
+function manualIntervalsFor(sessions: readonly ManualSession[]): OverviewInterval[] {
+  let cached = manualIntervalMemo.get(sessions);
+  if (!cached) {
+    cached = manualIntervals(sessions);
+    manualIntervalMemo.set(sessions, cached);
+  }
+  return cached;
+}
+
+function countdownIntervalsFor(sessions: readonly CountdownSession[]): OverviewInterval[] {
+  let cached = countdownIntervalMemo.get(sessions);
+  if (!cached) {
+    cached = countdownIntervals(sessions);
+    countdownIntervalMemo.set(sessions, cached);
+  }
+  return cached;
 }
 
 /**
@@ -228,28 +287,29 @@ function latestOpenSessionKey(record: FileRecord): string | undefined {
   return latest;
 }
 
-function collectIntervals(input: AccountInput): OverviewInterval[] {
-  const records = buildRecords(input);
-
-  const out: OverviewInterval[] = [
-    ...documentIntervalsFor(records),
-    ...manualIntervals(input.manual),
-    ...countdownIntervals(input.countdown),
-  ];
-
+function collectLiveIntervals(
+  input: AccountInput,
+  records: Record<string, FileRecord>,
+  out: OverviewInterval[],
+  fromAbs?: number,
+  toAbs?: number,
+): void {
   //  正在跑的会话：每条区间都到最后一个事件为止，剩下这段逐条补上。
   //  并行模式下不止一条，只看「当前焦点」会漏掉其它正在计时的轨迹。
   //  Running sessions: each interval stops at its last event, so the remainder is appended per
   //  session. Parallel mode can have several; looking only at the focused one drops the others.
-  const lives = input.live
+  const lives: readonly LiveTail[] = input.live
     ? (Array.isArray(input.live) ? input.live : [input.live])
     : [];
+  if (lives.length === 0) return;
+  const endAbs = toAbsoluteMinutes(formatLocalFull(new Date(input.nowMs)));
+  if (endAbs === null) return;
   for (const live of lives) {
     const record = records[live.filePath];
     const lastKey = record ? latestOpenSessionKey(record) : undefined;
     const startAbs = lastKey ? toAbsoluteMinutes(lastKey) : null;
-    const endAbs = toAbsoluteMinutes(formatLocalFull(new Date(input.nowMs)));
-    if (startAbs === null || endAbs === null || endAbs <= startAbs) continue;
+    if (startAbs === null || endAbs <= startAbs) continue;
+    if (fromAbs !== undefined && toAbs !== undefined && (endAbs <= fromAbs || startAbs >= toAbs)) continue;
     const channel: OverviewChannel = live.state === 'tracking' ? 'focus'
       : live.state === 'inactive' ? 'away'
         : live.state === 'idle' ? 'idle'
@@ -261,7 +321,46 @@ function collectIntervals(input: AccountInput): OverviewInterval[] {
       channel,
     });
   }
+}
 
+function collectIntervals(input: AccountInput): OverviewInterval[] {
+  const records = buildRecords(input);
+
+  const out: OverviewInterval[] = [
+    ...documentIntervalsFor(records),
+    ...manualIntervalsFor(input.manual),
+    ...countdownIntervalsFor(input.countdown),
+  ];
+
+  collectLiveIntervals(input, records, out);
+  return out;
+}
+
+function collectWindowIntervals(input: AccountInput, startAbs: number, endAbs: number): OverviewInterval[] {
+  const records = buildRecords(input);
+  const { byDay, multiDay } = documentBucketsFor(records);
+  const out: OverviewInterval[] = [];
+  const firstDay = Math.floor(startAbs / MINUTES_PER_DAY);
+  const lastDay = Math.ceil(endAbs / MINUTES_PER_DAY) - 1;
+  for (let day = firstDay; day <= lastDay; day++) {
+    const bucket = byDay.get(day);
+    if (!bucket) continue;
+    const dayStart = day * MINUTES_PER_DAY;
+    for (const interval of bucket) {
+      if (day > firstDay && interval.startAbs < dayStart) continue;
+      if (interval.endAbs > startAbs && interval.startAbs < endAbs) out.push(interval);
+    }
+  }
+  for (const interval of multiDay) {
+    if (interval.endAbs > startAbs && interval.startAbs < endAbs) out.push(interval);
+  }
+  for (const interval of manualIntervalsFor(input.manual)) {
+    if (interval.endAbs > startAbs && interval.startAbs < endAbs) out.push(interval);
+  }
+  for (const interval of countdownIntervalsFor(input.countdown)) {
+    if (interval.endAbs > startAbs && interval.startAbs < endAbs) out.push(interval);
+  }
+  collectLiveIntervals(input, records, out, startAbs, endAbs);
   return out;
 }
 
@@ -341,11 +440,9 @@ function computeAccount(input: AccountInput, anchor: string, days: number): Acco
 
   const policy = input.policy;
 
-  //  先按窗口裁掉，再做合并：全量历史合并是 O(n²)，在 1.4 万条事件上是几十毫秒起步
-  //  Window first, merge second: merging the whole history is O(n²) and starts at tens of milliseconds
-  //  on a 14k-event log.
-  const intervals = collectIntervals(input)
-    .filter((interval) => interval.endAbs > startAbs && interval.startAbs < endAbs);
+  //  先按窗口裁掉，再做合并：按自然日分桶只读窗口区间，避免每秒复制全量历史
+  //  Window first, merge second: query only day buckets overlapping the window instead of copying full history every second.
+  const intervals = collectWindowIntervals(input, startAbs, endAbs);
 
   const included = intervals.filter((interval) => {
     if (interval.source === 'view' && !policy.pluginViews) return false;

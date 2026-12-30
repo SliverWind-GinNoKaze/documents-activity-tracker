@@ -17,6 +17,13 @@ import type { PluginSettings } from './types';
  * choice, never a surprise after an upgrade.
  */
 export const DEFAULT_SETTINGS: PluginSettings = {
+  journalMode: 'daily',
+  syncRoot: 'ActivityTracker',
+  storageFormats: ['sqlite'],
+  saveMarkdown: false,
+  saveSqlite: true,
+  versionHistoryEnabled: true,
+  versionHistoryLimit: 100,
   panelLabelMode: 'always',
   countdownFocusFlow: true,
   filterMode: 'blacklist',
@@ -64,7 +71,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   // Two of four slots filled: enough to be useful out of the box, without crowding the
   // status bar before the user has asked for anything.
   statusBarMetrics: ['session', 'todayTotal', '', ''],
-  statusBarIconsOnly: false,
+  statusBarIconsOnly: true,
 
   //  落盘时机默认全开，行为与本功能引入之前一致；想安静下来的用户自己关。
   //  The flush triggers all default to on, so behaviour matches what this feature replaced; a
@@ -89,6 +96,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   //  倒计时默认开着，但停在最朴素的「倒计时 25 分钟」：番茄钟与不规则周期要用的人自己切。
   //  Countdown is on by default but idle at the plainest mode — a 25-minute countdown; pomodoro and
   //  irregular phases are there for whoever switches to them.
+  countdownOvertimeEnabled: false,
   countdownTimerEnabled: true,
   countdownMode: 'down',
   countdownMinutes: 25,

@@ -26,7 +26,7 @@ import { eventFileRefs } from '../core/migration';
 import { classifyUnfocusedInterval, listUnfocusedIntervals } from '../core/unfocused';
 import { buildFileRecords } from '../core/timeline';
 import { formatLocalFull, parseSessionStartTime } from '../core/time';
-import { readLastSeen, writeLastSeen } from '../data/liveTimerSnapshot';
+import { readLastSeen, writeLastSeen, type SnapshotStorage } from '../data/liveTimerSnapshot';
 import type {
   PluginSettings,
   SessionWrite,
@@ -39,6 +39,8 @@ import type { HistoryStore } from '../data/historyStore';
 
 /** Environment queries the service needs. */
 export interface TimerServiceDeps {
+  snapshots?: SnapshotStorage;
+  recoveryEvents?: () => readonly TimelineEvent[];
   isMobile?: boolean;
   store: TimerStore;
   history: HistoryStore;
@@ -201,7 +203,7 @@ export class TimerService {
    */
   async recoverUnfinishedSessions(): Promise<void> {
     try {
-      const events = this.deps.history.getEvents();
+      const events = this.deps.recoveryEvents?.() ?? this.deps.history.getEvents();
       if (events.length === 0) return;
 
       //  并行模式下可能有多个目标同时没闭合：按目标各取最后一条事件，逐个收尾
@@ -216,7 +218,7 @@ export class TimerService {
       if (unfinished.length === 0) return;
 
       await this.deps.history.flushNow();
-      const lastSeen = readLastSeen();
+      const lastSeen = readLastSeen(this.deps.snapshots);
       const nowFull = this.deps.clock.nowFull();
       const closed: TimelineEvent[] = [];
       for (const [filePath, last] of unfinished) {
@@ -228,8 +230,9 @@ export class TimerService {
         closed.push({ time: endTime, type: 'auto-save', file: filePath, state: 'saved' });
       }
       this.deps.history.appendEvents(closed);
-      writeLastSeen(null);
       await this.deps.history.flushNow();
+      // 落盘成功才清除恢复证据 / Retain the heartbeat until the closing events are durable.
+      writeLastSeen(null, this.deps.snapshots);
 
       this.deps.log.info(
         '[RTT][service] 已闭合上次遗留的未完成会话 / closed leftover sessions:',
@@ -306,7 +309,7 @@ export class TimerService {
       //  own last-seen instant.
       const paths = this.activePaths();
       if (paths.length === 0) {
-        if (force) writeLastSeen(null);
+        if (force) writeLastSeen(null, this.deps.snapshots);
         return;
       }
 
@@ -315,10 +318,10 @@ export class TimerService {
       this.lastHeartbeatAt = now;
       const at = this.deps.clock.nowFull();
       writeLastSeen({
-        filePath: paths[0]!,
+        filePath: paths[0],
         at,
         files: paths.map(filePath => ({ filePath, at })),
-      });
+      }, this.deps.snapshots);
     } catch (error) {
       this.deps.log.warn('[RTT][service] 心跳写入失败 / heartbeat write failed:', error);
     }
@@ -369,7 +372,8 @@ export class TimerService {
     try {
       await this.flushPendingWrites();
       if (!this.isCurrentLifecycle(revision)) return;
-      const current = this.deps.store.getState().files.get(filePath);
+      const currentState = this.deps.store.getState();
+      const current = currentState.files.get(filePath);
       if (current?.status !== STATUS.TRACKING || current.sessionStartTime !== file.sessionStartTime
         || current.lastTickTimestamp !== last) return;
 
@@ -383,21 +387,43 @@ export class TimerService {
         state: 'inactive',
         reason: 'frozen-gap',
         ...(this.deps.isMobile ? { unfocusedDisposition: 'ignored' as const }
-          : awayDisposition(file) ? { unfocusedDisposition: awayDisposition(file) } : {}),
+          : awayDisposition(current) ? { unfocusedDisposition: awayDisposition(current) } : {}),
       });
-      this.appendEvent({
-        time: this.deps.clock.nowFull(),
-        type: 'focus',
-        file: filePath,
-        state: 'tracking',
-        reason: 'frozen-gap-end',
-      });
+      //  收尾事件须与当前真实的焦点/空闲态一致：失焦或空闲时写 focus 会把后续时段误算成专注
+      //  The closing event must match the live focus/idle state: writing `focus` while unfocused or
+      //  idle would misclassify subsequent time as active reading.
+      if (!currentState.isWindowFocused) {
+        this.appendEvent({
+          time: this.deps.clock.nowFull(),
+          type: 'blur',
+          file: filePath,
+          state: 'inactive',
+          reason: 'frozen-gap-end-unfocused',
+          ...(awayDisposition(current) ? { unfocusedDisposition: awayDisposition(current) } : {}),
+        });
+      } else if (currentState.isIdle) {
+        this.appendEvent({
+          time: this.deps.clock.nowFull(),
+          type: 'idle',
+          file: filePath,
+          state: 'idle',
+          reason: 'frozen-gap-end-idle',
+        });
+      } else {
+        this.appendEvent({
+          time: this.deps.clock.nowFull(),
+          type: 'focus',
+          file: filePath,
+          state: 'tracking',
+          reason: 'frozen-gap-end',
+        });
+      }
 
       //  基准挪到"现在"：这段已经记进事件流，TICK 不该再按大间隔处理一次
       //  Move the baseline to now: the stretch is in the event stream, so TICK must not handle it again
       this.deps.store.dispatch({
         type: ActionTypes.RESTORE_FILE,
-        payload: { filePath, fileState: { ...file, lastTickTimestamp: now } },
+        payload: { filePath, fileState: { ...current, lastTickTimestamp: now } },
       });
 
       await this.flushPendingWrites();
@@ -1385,13 +1411,14 @@ export class TimerService {
     //  or a focus change has no moment attached and only buffers. Writing the file is the gate's call.
     await this.deps.history.flushNow({
       trigger: recordUpdates.length > 0 ? 'session-end' : undefined,
+      coalesce: true,
     });
   }
 
   /** The session's end timestamp. */
   private sessionEndTime(write: SessionWrite): string {
     const times = Object.keys(write.session).sort();
-    return times.length > 0 ? times[times.length - 1]! : this.deps.clock.nowFull();
+    return times.length > 0 ? times[times.length - 1] : this.deps.clock.nowFull();
   }
 
   /** Build the timeline event for a session write. */

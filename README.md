@@ -3,7 +3,7 @@
 一个用于 Obsidian 的文档阅读时间追踪插件，帮助你了解在每个文档上花费的时间；
 另附与追踪计时**相互独立**的两个计时器：正计时秒表与倒计时（倒计时 / 番茄钟 / 不规则周期）。
 
-> **本仓库是重构版（v1.9.0）**：源码已从单体 `main.js` 重构为 `src/` 下的 TypeScript
+> **本仓库是重构版（v1.11.1）**：源码已从单体 `main.js` 重构为 `src/` 下的 TypeScript
 > 分层模块，存储由 JSON 改为 SQLite（sql.js / WASM）。行为与数据格式的对照说明见
 > `docs/`，重构前的基线副本见 `docs/ROLLBACK.md`。
 
@@ -80,21 +80,15 @@ Release 中提供同名附件，安装时须下载全部四个运行文件，包
 
 ## 数据存储
 
-- 记录存于 **SQLite**，路径由设置的「自定义数据文件路径」换扩展名派生
-  （如 `Components/History/readTimeHistory.json` → `Components/History/readTimeHistory.sqlite`）。
-- **不迁移历史数据**：新库从空开始，只记录从此以后的使用。旧 JSON 数据文件**既不读取
-  也不改写**，原样留在磁盘上由用户自行处置。
-- 设置本身仍存于插件目录的 `data.json`（Obsidian 惯例）。
-- 表：`events`（事件流，唯一真相）、`records`（物化统计）、`manual_sessions`（正计时）、
-  `countdown_sessions`（倒计时，含模式、计划长度、是否跑完与分段方案）。两张会话表都有 `duration_ms` 与整秒的 `duration_seconds`。
-  后两张表分开是有意的：两本账各自查询，任何一条都不会混进对方的合计。
-- 库结构版本 6；旧库启动时自动补齐表与字段。更正保存在独立的 `record_edits` 版本表，保留原始事件和会话；同步合并后按每条记录的最新更正派生统计。
-- **多设备编辑前请先更新所有设备**：旧客户端不认识更正层，会继续显示原始时长；新版才能一致显示修改后的记录与统计。升级不会自动修正过去误记的后台时段，可在记录编辑中逐段归类。
-- 已知同步限制：多设备同时写入时，旧快照合并可能使已删除记录重新出现；删除同步尚未加入删除标记，本次未改动这套既有机制。
+1.11.0 默认按设备按日合并历史，亦可选独立批次或暂停同步。所有同步设备需要升级，详见 [同步说明](docs/SYNC_STORAGE.md)。以不可变操作作为跨设备同步依据，SQLite 使用本机 IndexedDB 缓存；旧公共 SQLite 只读导入，不再自动覆盖。可同时输出设备独立的 SQLite 文件和 Markdown + YAML 活动记录，并生成 Bases 表格。原始旧 JSON 不自动读取或迁移。
+
+顶栏支持选择导出、手动保存、Markdown / SQLite 合并导入及可关闭的增量版本历史。内部目录自动排除出活动追踪；同步日志应参与 LiveSync 同步，无需另加忽略规则。IndexedDB 位于 Obsidian 本机应用存储中，不是 Vault 文件。
+
+详见 [同步、转换与恢复说明](docs/SYNC_STORAGE.md)。新机制要求所有参与设备升级；目录写入成功不等于远端同步完成；真实多设备 LiveSync 仍待验证。
 
 ## API 兼容性
 
-最低支持 Obsidian 1.15.0：倒计时方案流程图使用 1.15 自带的 Pele 渲染器（通过 `loadMermaid()` 取得 `window.pele`），旧版本没有该能力。开发依赖仍固定为官方 `obsidian@1.7.2`，Pele 全局按本地声明的最小接口收窄，不把内部实现写进插件类型。`bun run lint:api` 使用官方 `obsidianmd/no-unsupported-api` 规则检查源码；检查与发布构建均包含此步骤。
+最低支持 Obsidian 1.15.0：倒计时方案流程图使用 1.15 自带的 Pele 渲染器（通过 `loadMermaid()` 取得 `window.pele`），旧版本没有该能力。开发依赖固定为官方 `obsidian@1.16.0`，Pele 全局按本地声明的最小接口收窄，不把内部实现写进插件类型。`bun run lint:api` 使用官方 `obsidianmd/no-unsupported-api` 规则检查源码；检查与发布构建均包含此步骤。
 
 ## 开发
 

@@ -201,3 +201,11 @@ export function selectCountdownEffectiveSeconds(state: TimerState, nowMs: number
 export function selectCountdownIsIdle(state: TimerState): boolean {
   return state.countdown.status === MANUAL_STATUS.IDLE;
 }
+
+/** 超时秒数，未到点或未启用时为 null；暂停不累加 / Overtime seconds, null when disabled or not due; pauses excluded. */
+export function selectCountdownOvertimeSeconds(state: TimerState, nowMs: number, enabled: boolean): number | null {
+  if (!enabled || state.countdown.status === 'idle' || !state.countdown.plan) return null;
+  const total = state.countdown.plan.phases.reduce((sum, phase) => sum + phase.seconds, 0);
+  const extra = selectCountdownEffectiveSeconds(state, nowMs) - total;
+  return extra >= 0 ? Math.floor(extra + 1e-9) : null;
+}

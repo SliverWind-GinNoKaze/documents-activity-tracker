@@ -33,7 +33,7 @@ export class RecordEditingService {
         const visits = buildVisits([...this.history.getEvents()], draft.originalFrom, draft.originalTo, true);
         const originalVisit = visits.find(visit => visit.target === draft.target && timestampMs(visit.to) > timestampMs(draft.originalFrom) && timestampMs(visit.from) < timestampMs(draft.originalTo));
         if (!originalVisit) throw new Error('找不到原始活动时段，请重新打开记录。');
-        if (draft.sourceFingerprint && draft.sourceFingerprint !== visitSourceFingerprint(this.history.getEvents(), draft.target, draft.originalFrom, draft.originalTo)) throw new Error('原始活动时段已发生变化，请重新打开后编辑。');
+        if (draft.sourceFingerprint && draft.sourceFingerprint !== visitSourceFingerprint(this.history.getEvents(), draft.target, draft.originalFrom, draft.originalTo, draft.sourceDevice)) throw new Error('原始活动时段已发生变化，请重新打开后编辑。');
       }
       edit = { ...metadata, kind: draft.kind, visit: { ...draft, note: draft.note.trim() } };
     }

@@ -101,7 +101,7 @@ export class PendingBuffer {
         };
         const read = (raw: unknown): void => {
           try { snapshot = parse(raw); }
-          catch (error) { tx.abort(); reject(error); }
+          catch (error) { tx.abort(); reject(error instanceof Error ? error : new Error('Invalid pending snapshot')); }
         };
         const request = store.get(this.key);
         request.onsuccess = () => {
@@ -138,34 +138,40 @@ export class PendingBuffer {
 
   /** 写入一份快照 / buffer a snapshot. */
   async write(bytes: ArrayBuffer): Promise<void> {
+    let db: IDBDatabase | undefined;
     try {
-      const db = await this.open();
+      const opened = await this.open();
+      db = opened;
       await new Promise<void>((resolve, reject) => {
-        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const tx = opened.transaction(STORE_NAME, 'readwrite');
         tx.objectStore(STORE_NAME).put({ bytes, savedAt: Date.now(), databasePath: this.databasePath }, this.key);
         tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error ?? new Error('IndexedDB write failed'));
+        tx.onabort = tx.onerror = () => reject(tx.error ?? new Error('IndexedDB write failed'));
       });
-      db.close();
     } catch (error) {
       this.reportUnavailable(error);
       throw error;
+    } finally {
+      db?.close();
     }
   }
 
   /** 清空暂存 / drop what is buffered. */
   async clear(): Promise<void> {
+    let db: IDBDatabase | undefined;
     try {
-      const db = await this.open();
+      const opened = await this.open();
+      db = opened;
       await new Promise<void>((resolve, reject) => {
-        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const tx = opened.transaction(STORE_NAME, 'readwrite');
         tx.objectStore(STORE_NAME).delete(this.key);
         tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error ?? new Error('IndexedDB clear failed'));
+        tx.onabort = tx.onerror = () => reject(tx.error ?? new Error('IndexedDB clear failed'));
       });
-      db.close();
     } catch (error) {
       this.reportUnavailable(error);
+    } finally {
+      db?.close();
     }
   }
 

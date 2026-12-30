@@ -15,6 +15,9 @@ import type { App, Plugin } from 'obsidian';
 
 /** Every I/O capability the store needs. */
 export interface DataAdapter {
+  readonly pluginDir?: string;
+  readonly localOnly?: boolean;
+  readonly loadedLocalDatabase?: boolean;
   /** read a vault-relative path as text */
   read(path: string): Promise<string>;
   /** write a vault-relative path */
@@ -50,7 +53,7 @@ export class ObsidianAdapter implements DataAdapter {
    * `manifest.dir` is normally supplied by the host; when absent, fall back to the
    * conventional layout so bundled assets can still be located.
    */
-  private get pluginDir(): string {
+  get pluginDir(): string {
     const manifest = this.plugin.manifest;
     return manifest.dir ?? `${this.app.vault.configDir}/plugins/${manifest.id}`;
   }
@@ -86,6 +89,6 @@ export class ObsidianAdapter implements DataAdapter {
   }
 
   async saveData(data: unknown): Promise<void> {
-    await this.plugin.saveData(data as Record<string, unknown>);
+    await this.plugin.saveData(data);
   }
 }

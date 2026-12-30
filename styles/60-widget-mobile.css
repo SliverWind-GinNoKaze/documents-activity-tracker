@@ -3,11 +3,11 @@
    ============================================================ */
 
 .rtt-widget-mobile {
-    position: fixed !important;
-    top: 130px !important;  /* 初始位置，实际由 JS 动态计算 */
-    left: 50% !important;
-    transform: translateX(-50%) !important;
-    z-index: 50 !important;
+    position: fixed;
+    top: 130px;  /* 初始位置，实际由 JS 动态计算 */
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 50;
 
     /* 视觉样式 */
     background: var(--background-primary);
@@ -24,7 +24,6 @@
     max-width: 95vw;  /* 限制最大宽度为视口 95% */
 
     /* Flexbox 布局替代 Grid，更灵活 */
-    display: flex !important;
     flex-wrap: wrap;  /* 允许换行 */
     gap: 8px 10px;
     align-items: center;
@@ -71,7 +70,7 @@
     }
 
     .rtt-widget-mobile > .rtt-full-content {
-        grid-template-columns: repeat(2, 1fr);  /* 两列 */
+        grid-template-columns: repeat(2, minmax(0, 1fr));  /* 两列 */
         gap: 6px 8px;
     }
 
@@ -114,13 +113,17 @@
 
 /* ========== 收缩状态布局 ========== */
 
-/* 移动端组件隐藏状态 */
+/* 显示与隐藏互斥 / Keep visibility states mutually exclusive. */
+.rtt-widget-mobile:not(.rtt-widget-hidden) {
+    display: flex;
+}
+
 .rtt-widget-mobile.rtt-widget-hidden {
-    display: none !important;
+    display: none;
 }
 
 /* 桌面端全尺寸布局容器 - 横向 flex 布局 */
-.rtt-widget > .rtt-full-content {
+.rtt-widget:not(.rtt-widget-mobile) > .rtt-full-content {
     display: flex;
     align-items: center;
     gap: 0;
@@ -158,14 +161,14 @@
 
 /* 收缩态按钮放大 */
 .rtt-widget-mobile.rtt-widget-collapsed .rtt-mobile-collapse {
-    width: 32px !important;
-    height: 32px !important;
-    padding: 7px !important;
+    width: 32px;
+    height: 32px;
+    padding: 7px;
 }
 
 .rtt-widget-mobile.rtt-widget-collapsed .rtt-mobile-collapse svg {
-    width: 20px !important;
-    height: 20px !important;
+    width: 20px;
+    height: 20px;
 }
 
 /* 小屏幕收缩态优化 */

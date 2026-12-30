@@ -1,3 +1,4 @@
+import { normalizeStorageFormats } from './storageFormats';
 /**
  * Settings normalisation
  *
@@ -145,6 +146,13 @@ export function mergeSettings(loaded: unknown): PluginSettings {
   //  两个目标列表走各自的净化：通用数组分支只保证「是数组」，不管元素是否可用。
   //  The two target lists get their own sanitising: the generic array branch only checks that
   //  the value is an array, not that its entries are usable.
+  if (!['daily','batches','local'].includes(merged.journalMode)) merged.journalMode = DEFAULT_SETTINGS.journalMode;
+  merged.storageFormats = normalizeStorageFormats(source.storageFormats,source);
+  merged.saveMarkdown = merged.storageFormats.includes('markdown-yaml');
+  merged.saveSqlite = merged.storageFormats.includes('sqlite');
+  const syncRoot = merged.syncRoot.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  merged.syncRoot = syncRoot && !syncRoot.startsWith('/') && !syncRoot.split('/').some(part => !part || part === '.' || part === '..' || part.startsWith('.')) ? syncRoot : DEFAULT_SETTINGS.syncRoot;
+  merged.versionHistoryLimit = Math.max(10, Math.min(1000, Math.floor(merged.versionHistoryLimit || 100)));
   merged.ignoredTargets = normalizeStringList(source.ignoredTargets, normalizeIgnoreEntry);
   merged.knownViewTargets = normalizeStringList(source.knownViewTargets, normalizeViewTarget);
 

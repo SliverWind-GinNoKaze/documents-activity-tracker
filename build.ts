@@ -100,9 +100,9 @@ const CSS_MODULES: readonly string[] = [...CSS_MODULES_BASE, ...CSS_MODULES_EXTR
  * been byte-faithful. That proof is spent: `90-session-detail.css` carried an orphaned
  * declaration block and a stray `}` (a CSS parser drops both, so nothing rendered
  * differently, but a linter rejects the file). Removing them was deliberate, so the
- * reference now simply records the concatenation as of that fix.
+ * reference now includes the reviewed mobile widget cascade and sizing rules.
  */
-const CSS_REFERENCE_MD5 = 'e7530c7666b9b8899604bc76651d0a49';
+const CSS_REFERENCE_MD5 = '423f2d67c2f038c6040f83097ebe6a0a';
 
 const md5 = (data: Uint8Array | string): string =>
   createHash('md5').update(data).digest('hex');
@@ -179,7 +179,7 @@ async function buildCss(): Promise<void> {
   const baseDigest = md5(concat(baseChunks));
   if (baseDigest !== CSS_REFERENCE_MD5) {
     console.error(
-      `[build] ✗ 既有样式模块与拆分前不一致 / base style modules differ from pre-split original:\n` +
+      `[build] ✗ 基础样式与基线不一致 / base style modules differ from the reviewed baseline:\n` +
         `        期望 expected ${CSS_REFERENCE_MD5}\n` +
         `        实际 actual   ${baseDigest}`,
     );

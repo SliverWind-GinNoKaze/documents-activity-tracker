@@ -40,6 +40,7 @@ export interface TickerOptions {
 }
 
 export class HScrollTicker {
+  private readonly owner = this.track.win;
   private readonly speed: number;
   private readonly startDelayMs: number;
   private readonly endDelayMs: number;
@@ -77,24 +78,25 @@ export class HScrollTicker {
     //  偏好"处理。
     //  When the system asks for reduced motion, showing the start of the name is enough. An older
     //  WebView without matchMedia means "no such preference".
-    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+    if (this.owner.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
 
-    this.timerId = window.setTimeout(() => {
+    this.timerId = this.owner.setTimeout(() => {
       this.timerId = null;
       if (!this.overflows()) return;
-      this.intervalId = window.setInterval(() => this.step(), TICK_MS);
+      this.intervalId = this.owner.setInterval(() => this.step(), TICK_MS);
     }, this.startDelayMs);
   }
 
   /** 停止并清掉所有计时器与内联样式 / stop, and clear every timer and inline style. */
   destroy(): void {
-    if (this.intervalId !== null) window.clearInterval(this.intervalId);
-    if (this.timerId !== null) window.clearTimeout(this.timerId);
+    if (this.intervalId !== null) this.owner.clearInterval(this.intervalId);
+    if (this.timerId !== null) this.owner.clearTimeout(this.timerId);
     this.intervalId = null;
     this.timerId = null;
     this.resetting = false;
     this.currentX = 0;
-    this.track.setCssProps({ transition: 'none', transform: 'translateX(0px)', opacity: '1' });
+    this.track.removeClass('is-fading', 'is-faded');
+    this.track.setCssProps({ '--rtt-scroll-x': '' });
   }
 
   /** 当前是否放不下 / whether the text currently overflows its window. */
@@ -122,7 +124,7 @@ export class HScrollTicker {
     const overflow = this.overflowPx();
     if (overflow <= OVERFLOW_EPSILON) {
       this.currentX = 0;
-      this.track.setCssProps({ transition: 'none', transform: 'translateX(0px)' });
+      this.track.setCssProps({ '--rtt-scroll-x': '' });
       return;
     }
 
@@ -134,7 +136,7 @@ export class HScrollTicker {
       return;
     }
 
-    this.track.setCssProps({ transform: `translateX(-${this.currentX}px)` });
+    this.track.setCssProps({ '--rtt-scroll-x': -this.currentX + 'px' });
   }
 
   /**
@@ -143,20 +145,20 @@ export class HScrollTicker {
    */
   private wrapUp(): void {
     this.resetting = true;
-    const fadeSeconds = this.fadeMs / 1000;
+    this.track.setCssProps({ '--rtt-fade-time': this.fadeMs + 'ms' });
 
-    this.timerId = window.setTimeout(() => {
-      this.track.setCssProps({ transition: `opacity ${fadeSeconds}s ease`, opacity: '0' });
+    this.timerId = this.owner.setTimeout(() => {
+      this.track.addClass('is-fading', 'is-faded');
 
-      this.timerId = window.setTimeout(() => {
+      this.timerId = this.owner.setTimeout(() => {
         this.currentX = 0;
-        this.track.setCssProps({ transition: 'none', transform: 'translateX(0px)' });
+        this.track.setCssProps({ '--rtt-scroll-x': '' });
 
-        this.timerId = window.setTimeout(() => {
-          this.track.setCssProps({ transition: `opacity ${fadeSeconds}s ease`, opacity: '1' });
+        this.timerId = this.owner.setTimeout(() => {
+          this.track.removeClass('is-faded');
 
-          this.timerId = window.setTimeout(() => {
-            this.track.setCssProps({ transition: 'none' });
+          this.timerId = this.owner.setTimeout(() => {
+            this.track.removeClass('is-fading');
             this.resetting = false;
             this.timerId = null;
           }, this.fadeMs);

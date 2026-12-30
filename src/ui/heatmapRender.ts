@@ -81,7 +81,7 @@ export function mergeSegments<S extends HeatmapSegment>(
     const cls = classOf(segment);
     const last = blocks[blocks.length - 1];
 
-    if (last && classOf(last.members[0]!) === cls && (!groupOf || groupOf(last.members[0]!) === groupOf(segment))) {
+    if (last && classOf(last.members[0]) === cls && (!groupOf || groupOf(last.members[0]) === groupOf(segment))) {
       const lastEnd = last.startMinute + last.durationMinutes;
       if (segment.startMinute <= lastEnd + TOUCH_EPSILON) {
         last.durationMinutes =
@@ -501,11 +501,9 @@ export function renderHeatmap<S extends HeatmapSegment>(
 
   renderHeatmapAxis(wrap);
 
-  const firstHour = Math.max(0, interesting[0]!.hour - 1);
-  const lastHour = Math.min(23, interesting[interesting.length - 1]!.hour + 1);
-
-  for (let hour = firstHour; hour <= lastHour; hour++) {
-    const row = rows[hour]!;
+  // 没有记录的小时不占行 / Omit hours without records.
+  for (const row of interesting) {
+    const hour = row.hour;
     const rowEl = wrap.createDiv({ cls: 'rtt-hm-row' });
     rowEl.dataset.rttHour = String(hour);
     rowEl.createDiv({ cls: 'rtt-hm-hlabel', text: String(hour).padStart(2, '0') });
@@ -544,7 +542,7 @@ export function renderHeatmapTrack<S extends HeatmapSegment>(
   // pieces, and one-click-per-piece is both unreadable and unhittable.
   const blocks = mergeSegments(row.segments, classOf, groupOf);
   for (const block of blocks) {
-    const representative = block.members[0]!;
+    const representative = block.members[0];
     const seg = bar.createDiv({ cls: `rtt-hm-seg ${classOf(representative)}` });
     if (groupOf) seg.dataset.rttGroup = groupOf(representative);
     if (runOf) seg.dataset.rttRun = runOf(representative);
@@ -559,7 +557,7 @@ export function renderHeatmapTrack<S extends HeatmapSegment>(
     };
     // A clipped slice loses its rounding so the stretch still reads as one
     const joined = blocks.some(other => other !== block && groupOf
-      && groupOf(other.members[0]!) === groupOf(representative)
+      && groupOf(other.members[0]) === groupOf(representative)
       && (Math.abs(other.startMinute + other.durationMinutes - block.startMinute) < TOUCH_EPSILON
         || Math.abs(block.startMinute + block.durationMinutes - other.startMinute) < TOUCH_EPSILON));
     if (block.clipped || joined) props['border-radius'] = '0';

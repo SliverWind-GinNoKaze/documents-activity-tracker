@@ -27,6 +27,16 @@ import { applyFileRecordEdits, editsOf, filterEventHistory } from './recordEditi
 /** Max credible unfinished session: 24h. */
 export const MAX_SESSION_DURATION = 24 * 60 * 60;
 
+// 同一异常在多次重算中只提示一次，限制诊断状态大小。 / Bound repeated diagnostics across timeline rebuilds.
+const warnedTails = new Set<string>();
+function warnAbnormalTail(event: TimelineEvent): void {
+  const key = JSON.stringify([event.syncDevice, eventFileRefs(event), event.time]);
+  if (warnedTails.has(key)) return;
+  if (warnedTails.size >= 64) return;
+  warnedTails.add(key);
+  console.warn('[RTT][timeline] 跳过异常未闭合会话 / skipping abnormal open session:', event.time);
+}
+
 /** Whether an event closes a session. */
 function isSaveLike(event: TimelineEvent): boolean {
   return event.type === 'save' || event.type === 'auto-save';
@@ -96,7 +106,7 @@ export function computeSessionDurations(
   let abnormal = false;
 
   for (let i = 0; i < boundaries.length; i++) {
-    const current = boundaries[i]!;
+    const current = boundaries[i];
 
     if (isSaveLike(current) || current.type === 'discard') continue;
 
@@ -126,10 +136,7 @@ export function computeSessionDurations(
     //  real events is measured evidence and must be kept even if the session never
     //  closed; zeroing the whole session would discard real readings.
     if (extrapolated && gap > MAX_SESSION_DURATION) {
-      console.warn(
-        '[RTT][timeline] 跳过异常未闭合会话 / skipping abnormal open session:',
-        current.time,
-      );
+      warnAbnormalTail(current);
       abnormal = true;
       continue;
     }
@@ -188,11 +195,30 @@ export function buildFileRecords(
   timeline: readonly TimelineEvent[],
   nowMs: number,
   today: string = todayStr(),
-  options: { countUnfocused?: boolean; countPluginViews?: boolean } = {},
+  options: { countUnfocused?: boolean; countPluginViews?: boolean; limitToObserved?: boolean } = {},
+  replay?: { targets?: ReadonlySet<string>; open: Set<string> },
 ): Record<string, FileRecord> {
   //  Reading is "in-window plus out-of-window" unless the user turned that off. The
   //  out-of-window figures are still collected either way — the toggle changes what counts
   //  toward a total, never what is recorded or shown on its own.
+  if(options.limitToObserved)nowMs=Math.min(nowMs,timeline.reduce((latest,event)=>Math.max(latest,parseSessionStartTime(event.time)?.getTime()??0),0));
+  const devices = new Set<string | undefined>();
+  for (const event of timeline) devices.add(event.syncDevice);
+  if (devices.size > 1) {
+    const combined: Record<string, FileRecord> = Object.create(null) as Record<string, FileRecord>;
+    for (const device of devices) {
+      const group = filterEventHistory(timeline, event => event.syncDevice === device, edit => edit.visit.sourceDevice === device);
+      for (const [path, record] of Object.entries(buildFileRecords(group, nowMs, today, options, replay))) {
+        const previous = combined[path];
+        combined[path] = previous ? { ...record, totalReadTime: previous.totalReadTime + record.totalReadTime,
+          unfocusedReadTime: previous.unfocusedReadTime + record.unfocusedReadTime, readTimeToday: previous.readTimeToday + record.readTimeToday,
+          unfocusedReadTimeToday: previous.unfocusedReadTimeToday + record.unfocusedReadTimeToday,
+          lastReadAt: previous.lastReadAt > record.lastReadAt ? previous.lastReadAt : record.lastReadAt,
+          readTimeLine: [...previous.readTimeLine, ...record.readTimeLine], hasAbnormalSession: previous.hasAbnormalSession || record.hasAbnormalSession } : record;
+      }
+    }
+    return combined;
+  }
   const countUnfocused = options.countUnfocused !== false;
   const fileRecords: Record<string, FileRecord> = {};
   if (timeline.length === 0) return applyFileRecordEdits(fileRecords, timeline, today, options, nowMs);
@@ -236,6 +262,8 @@ export function buildFileRecords(
           currentSessions.delete(key);
         }
       }
+      // 其它目标的非并行开始仍会关闭本目标。 / A different legacy start still closes our open sessions.
+      if (replay?.targets && !replay.targets.has(event.file)) continue;
       currentSessions.set(event.file, { filePath: event.file, events: [event], endedAt: null });
       continue;
     }
@@ -270,7 +298,10 @@ export function buildFileRecords(
   }
 
   // Whatever is still open is genuinely running and may be extrapolated in the live view.
-  for (const session of currentSessions.values()) closeSession(session, null);
+  for (const session of currentSessions.values()) {
+    replay?.open.add(session.filePath);
+    closeSession(session, null);
+  }
 
   for (const [filePath, sessions] of Object.entries(fileSessions)) {
     const readTimeLine: SessionStateMap[] = [];
@@ -350,7 +381,7 @@ export function buildFileRecords(
       unfocusedReadTime += durations.unfocusedSeconds;
 
       const sorted = keys.slice().sort();
-      const firstTime = sorted[0]!;
+      const firstTime = sorted[0];
       if (firstTime.startsWith(today)) {
         readTimeToday += sessionDuration;
         // Scoped to today like `readTimeToday`, so a today-only view never pairs a
@@ -358,7 +389,7 @@ export function buildFileRecords(
         unfocusedReadTimeToday += durations.unfocusedSeconds;
       }
 
-      const lastTime = sorted[sorted.length - 1]!;
+      const lastTime = sorted[sorted.length - 1];
       if (lastTime > lastReadAt) lastReadAt = lastTime;
     }
 
@@ -396,7 +427,7 @@ export function recalcAggregates(
     totalReadTime += activeSec;
 
     const timestamps = Object.keys(session).sort();
-    if (timestamps.length > 0 && timestamps[0]!.startsWith(today)) {
+    if (timestamps.length > 0 && timestamps[0].startsWith(today)) {
       readTimeToday += activeSec;
     }
   }

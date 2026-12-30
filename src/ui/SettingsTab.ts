@@ -6,12 +6,21 @@
  *
  */
 
-import { Notice, PluginSettingTab, Setting, type App, type Plugin } from 'obsidian';
+import {
+  Notice,
+  PluginSettingTab,
+  type SettingDefinition,
+  type SettingDefinitionItem,
+  type SettingDefinitionGroup,
+  type App,
+  type Plugin,
+} from 'obsidian';
 
 import { t } from '../core/i18n';
 import { isPluginViewKey, pluginViewLabel } from '../core/activePath';
 import { withEntryIgnored } from '../core/ignoreTargets';
 import { metricById, normalizeSelection, optionsForSlot } from '../core/statusMetrics';
+import { STORAGE_FORMATS, type StorageFormat } from '../core/storageFormats';
 import type { PluginSettings } from '../core/types';
 
 /** Settings tab dependencies. */
@@ -36,455 +45,377 @@ export class ReadTimeSettingTab extends PluginSettingTab {
     super(app, plugin);
   }
 
-  /** 控件回调保持 void，保存失败在界面提示 / keep SDK callbacks void and surface save failures. */
+  /** 只有联动选项或列表改变时才重建 / Rebuild only for dependent lists and rollback. */
+  private refresh(): void {
+    const positions = new Map<HTMLElement, number>();
+    for (let el: HTMLElement | null = this.containerEl; el; el = el.parentElement) {
+      positions.set(el, el.scrollTop);
+    }
+    this.update();
+    for (const [el, top] of positions) if (el.isConnected) el.scrollTop = top;
+  }
+
   private save(patch: Partial<PluginSettings>, onSaved?: () => void): void {
-    void this.deps.save(patch).then(() => onSaved?.()).catch((error: unknown) => {
-      new Notice(error instanceof Error ? error.message : 'Could not save tracker settings');
-    });
+    void this.deps
+      .save(patch)
+      .then(onSaved)
+      .catch(() => {
+        // 保存队列已通知失败，恢复回滚后的控件 / The queue notifies on failure. Restore the saved values.
+        this.refresh();
+      });
   }
 
-  /**
-   * 写入整份忽略列表并重建 / write the whole ignore list and rebuild.
-   *
-   * 整表写入而不是逐条 patch：装配层需要对比新旧两份，才知道哪些条目被移出、该给谁解除自动开始
-   * 压制。重建放在 Promise 之后，滚动位置由 {@link display} 保存。
-   * A whole-list write rather than per-entry patches: the assembly layer diffs old and new to know
-   * which entries left and which targets need their auto-start suppression cleared. The rebuild
-   * follows the promise; {@link display} preserves the scroll position.
-   */
-  private setIgnoredTargets(next: string[]): void {
-    void this.deps.setIgnoredTargets(next).then(() => { this.display(); }).catch((error: unknown) => {
-      new Notice(error instanceof Error ? error.message : 'Could not save tracker settings');
-    });
+  private changeIgnored(entry: string, ignored: boolean): void {
+    const next = withEntryIgnored(this.deps.settings().ignoredTargets ?? [], entry, ignored);
+    void this.deps.setIgnoredTargets(next).then(
+      () => this.refresh(),
+      () => this.refresh(),
+    );
   }
 
-  private category: string | null = null;
-
-  override display(): void {
-    //  设置页经常整块重建（开关、模式、状态栏槽位改变后都要重排），而 `empty()` 会把滚动位置
-    //  一并清零 —— 用户每改一次就被弹回页首。重建前记录本元素及所有可滚动祖先的位置，建完还原。
-    //  The tab is rebuilt wholesale after toggles and dropdowns, and `empty()` resets scrolling — the
-    //  user is thrown back to the top after every edit. Record this element and its scrollable
-    //  ancestors before rebuilding, then put every position back.
-    const scrollers: Array<{ element: HTMLElement; top: number }> = [];
-    for (let element: HTMLElement | null = this.containerEl; element; element = element.parentElement) {
-      scrollers.push({ element, top: element.scrollTop });
-    }
-    try {
-      this.renderSettings();
-    } finally {
-      for (const { element, top } of scrollers) {
-        if (element.isConnected) element.scrollTop = top;
-      }
-    }
-  }
-
-  /**
-   * 忽略列表区块 / the ignore-list section.
-   *
-   * 插件视图没有路径，过滤规则表达不了，所以这里保留一份「见过的视图」清单并直接给开关 —— 这就是
-   * 用户「复排除时快速选择」的入口。笔记与目录条目则由侧栏菜单写入，只在这里展示与撤销。
-   *
-   * Plugin views have no path, so filter patterns cannot express them. Keeping every view ever seen
-   * here and offering a toggle is the "quickly exclude it again" entry point. Note and folder
-   * entries are written by the sidebar menu and merely shown (and removed) here.
-   */
-  private renderIgnoreSection(containerEl: HTMLElement, settings: PluginSettings): void {
-    new Setting(containerEl).setName(t('ignoredSection')).setHeading();
-    containerEl.createEl('p', {
-      cls: 'setting-item-description',
-      text: t('ignoredSectionDesc'),
-    });
-
+  private ignoredGroups(settings: PluginSettings): SettingDefinitionGroup[] {
     const ignored = settings.ignoredTargets ?? [];
-    //  清单 = 见过的视图 ∪ 已忽略的视图键；后者可能在旧配置里直接写过，不能因清单缺失就丢掉。
-    //  The list is known views plus ignored view keys: the latter may predate the known list and
-    //  must not become invisible just because it was never recorded.
     const views = [...new Set([...(settings.knownViewTargets ?? []), ...ignored.filter(isPluginViewKey)])];
     const entries = ignored.filter((entry) => !isPluginViewKey(entry));
-
-    if (views.length === 0 && entries.length === 0) {
-      containerEl.createEl('p', {
-        cls: 'setting-item-description',
-        text: t('ignoredNone'),
-      });
-      return;
-    }
-
-    if (views.length > 0) {
-      containerEl.createEl('h4', { text: t('ignoredKnownViews') });
-      containerEl.createEl('p', {
-        cls: 'setting-item-description',
-        text: t('ignoredKnownViewsDesc'),
-      });
-      for (const view of views) {
-        new Setting(containerEl)
-          .setName(pluginViewLabel(view))
-          .setDesc(view)
-          .addToggle((toggle) =>
-            toggle
-              .setValue(!ignored.includes(view))
-              .onChange((value) => {
-                this.setIgnoredTargets(
-                  withEntryIgnored(this.deps.settings().ignoredTargets ?? [], view, !value),
-                );
-              }),
-          );
-      }
-    }
-
-    if (entries.length > 0) {
-      containerEl.createEl('h4', { text: t('ignoredEntries') });
-      for (const entry of entries) {
-        const folder = entry.endsWith('/');
-        new Setting(containerEl)
-          .setName(folder ? entry.replace(/\/+$/, '') : entry)
-          .setDesc(folder ? t('ignoredFolderTag') : t('ignoredNoteTag'))
-          .addExtraButton((button) =>
-            button
-              .setIcon('rotate-ccw')
-              .setTooltip(t('ignoredRemove'))
-              .onClick(() => {
-                this.setIgnoredTargets(
-                  withEntryIgnored(this.deps.settings().ignoredTargets ?? [], entry, false),
-                );
-              }),
-          );
-      }
-    }
-  }
-
-  /** 真正构建设置项；滚动位置由 {@link display} 负责保持 / builds the tab; `display` keeps the scroll. */
-  private renderSettings(): void {
-    const host = this.containerEl;
-    host.empty();
-    const categories = [
-      ['general', 'activity', '计时与追踪', '功能开关、自动开始与文档追踪'],
-      ['countdown', 'hourglass', '倒计时', '倒计时开关、专注过程图与收尾备注'],
-      ['storage', 'database', '数据与保存', '落盘时机与数据库路径'],
-      ['appearance', 'palette', '显示与顶栏', '时间格式、顶栏标签与状态栏'],
-      ['filters', 'filter', '过滤与排除', '追踪范围与忽略列表'],
+    const groups: SettingDefinitionGroup[] = [
+      {
+        type: 'group',
+        heading: t('ignoredSection'),
+        items: [{ name: t('ignoredSectionDesc'), desc: views.length || entries.length ? '' : t('ignoredNone') }],
+      },
     ];
-    if (!this.category) {
-      new Setting(host).setName(t('settingsTitle')).setHeading();
-      for (const [id, , title, desc] of categories) {
-        // 使用原生设置行与图标按钮 / Use native setting rows and icon controls.
-        new Setting(host).setName(title!).setDesc(desc!).addExtraButton(button => button
-          .setIcon('chevron-right')
-          .setTooltip(title!)
-          .onClick(() => { this.category = id!; this.display(); }));
-      }
-      return;
-    }
-    const title = categories.find(([id]) => id === this.category)?.[2] ?? t('settingsTitle');
-    new Setting(host).setName(title).setHeading().setClass('rtt-settings-heading')
-      .addExtraButton(button => button.setIcon('chevron-left').setTooltip('返回分类 / Back to categories')
-        .onClick(() => { this.category = null; this.display(); }));
-    const sections = new Map<string, HTMLElement>();
-    for (const [id] of categories) { const el = host.createDiv(); el.hidden = id !== this.category; sections.set(id!, el); }
-    let containerEl = sections.get('general')!;
-
-    const settings = this.deps.settings();
-
-
-    // feature toggles ────────────────────────────────────────
-    new Setting(containerEl)
-      .setName(t('settingDocumentTracking'))
-      .setDesc(t('settingDocumentTrackingDesc'))
-      .addToggle((toggle) =>
-        toggle
-          .setValue(settings.documentTrackingEnabled !== false)
-          .onChange((value) => {
-            this.save({ documentTrackingEnabled: value }, () => { this.display(); });
-          }),
-      );
-
-    new Setting(containerEl)
-      .setName(t('settingManualTimer'))
-      .setDesc(t('settingManualTimerDesc'))
-      .addToggle((toggle) =>
-        toggle
-          .setValue(settings.manualTimerEnabled !== false)
-          .onChange((value) => {
-            this.save({ manualTimerEnabled: value }, () => { this.display(); });
-          }),
-      );
-
-    // timing behaviour ──────────────────────────────────────
-    new Setting(containerEl)
-      .setName(t('autoStart'))
-      .setDesc(t('autoStartDesc'))
-      .addDropdown((dropdown) =>
-        dropdown
-          .addOption('always', t('autoStartAlways'))
-          .addOption('start-only', t('autoStartStartOnly'))
-          .addOption('return-only', t('autoStartReturnOnly'))
-          .addOption('manual', t('autoStartManual'))
-          .setValue(settings.autoStartMode)
-          .onChange((value) => {
-            // 无感模式依赖全自动，读取最新设置以免闭包过期 / ambient requires Always; read current settings.
-            const leftAmbient = this.deps.settings().ambientTracking === true && value !== 'always';
-            this.save({
-              autoStartMode: value,
-              ...(leftAmbient ? { ambientTracking: false, singleThreadTracking: true } : {}),
-            }, () => { if (leftAmbient) new Notice(t('ambientExited')); });
-          }),
-      );
-
-    new Setting(containerEl)
-      .setName(t('minRead'))
-      .setDesc(t('minReadDesc'))
-      .addText((text) =>
-        text.setValue(String(settings.minReadSeconds)).onChange((value) => {
-          const parsed = parseInt(value, 10);
-          this.save({
-            minReadSeconds: Number.isFinite(parsed) ? Math.max(0, parsed) : 0,
-          });
-        }),
-      );
-
-    //  「离开窗口算作什么」搬到了侧栏文档面板的「离开与空闲」区块：改这个判断时，人正看着它影响的
-    //  那几个数字，隔着一层设置页去改既看不见效果，也容易忘了自己设过什么。空闲超时的开关与秒数
-    //  也在同一个弹窗里，设置页不再重复。
-    //  "What away time counts as" moved to the document panel's "away and idle" block: the judgement is
-    //  made while looking at the numbers it moves, and a settings page both hides the effect and is
-    //  easy to forget. The idle switch and seconds live in the same modal; the settings tab no longer
-    //  duplicates them.
-    containerEl.createEl('p', {
-      cls: 'setting-item-description',
-      text: t('settingCountUnfocusedMoved'),
-    });
-
-    new Setting(containerEl)
-      .setName(t('settingMobileMultiWindow'))
-      .setDesc(t('settingMobileMultiWindowDesc'))
-      .addToggle(toggle => toggle
-        .setValue(settings.mobileMultiWindow === true)
-        .onChange(value => { this.save({ mobileMultiWindow: value }); }));
-
-    new Setting(containerEl)
-      .setName(t('settingCountPluginViews'))
-      .setDesc(t('settingCountPluginViewsDesc'))
-      .addToggle(toggle => toggle
-        .setValue(settings.countPluginViewsAsReading !== false)
-        .onChange((value) => {
-          this.save({ countPluginViewsAsReading: value });
-        }));
-
-    containerEl = sections.get('countdown')!;
-    new Setting(containerEl).setName('全屏圆环顶部显示过程图').addToggle(toggle => toggle.setValue(settings.countdownFocusFlow).onChange(value => { this.save({ countdownFocusFlow: value }); }));
-    // 倒计时 / countdown ──────────────────────────────────────────
-    //
-    //  与正计时分开的一整组：它是另一本账，开关、模式与时长都只属于它。方案在开始时冻结，所以这里
-    //  改的东西只影响**下一次**开始。
-    //  A group of its own, separate from the count-up: another ledger, with its own toggle, mode and
-    //  lengths. The plan is frozen at start, so anything changed here applies to the **next** run.
-    new Setting(containerEl)
-      .setName(t('settingCountdown'))
-      .setDesc(t('settingCountdownDesc'))
-      .setHeading();
-
-    new Setting(containerEl)
-      .setName(t('countdownEnabledToggle'))
-      .setDesc(t('countdownEnabledToggleDesc'))
-      .addToggle((toggle) =>
-        toggle
-          .setValue(settings.countdownTimerEnabled !== false)
-          .onChange((value) => {
-            this.save({ countdownTimerEnabled: value }, () => { this.display(); });
-          }),
-      );
-
-    //  模式、时长与分段都在倒计时面板里改（类型切换 + 「本次方案」旁的编辑入口）；
-    //  设置页只留全局开关与收尾备注，避免同一个值有两套编辑入口。
-    //  Mode, lengths and phases are edited in the countdown panel (mode switch plus the plan editor
-    //  beside "This plan"); settings keeps only the global toggle and the finish-note prompt.
-    new Setting(containerEl)
-      .setName(t('countdownPromptNote'))
-      .setDesc(t('countdownPromptNoteDesc'))
-      .addToggle((toggle) =>
-        toggle.setValue(settings.countdownPromptNote === true).onChange((value) => {
-          this.save({ countdownPromptNote: value });
-        }),
-      );
-
-    containerEl = sections.get('storage')!;
-    // 落盘时机 / when the vault file is written ────────────────────
-    new Setting(containerEl).setName(t('flushTitle')).setDesc(t('flushDesc')).setHeading();
-
-    new Setting(containerEl)
-      .setName(t('flushOnSessionEnd'))
-      .setDesc(t('flushOnSessionEndDesc'))
-      .addToggle((toggle) =>
-        toggle
-          .setValue(settings.flushOnSessionEnd !== false)
-          .onChange((value) => {
-            this.save({ flushOnSessionEnd: value });
-          }),
-      );
-
-    new Setting(containerEl)
-      .setName(t('flushOnQuit'))
-      .setDesc(t('flushOnQuitDesc'))
-      .addToggle((toggle) =>
-        toggle
-          .setValue(settings.flushOnQuit !== false)
-          .onChange((value) => {
-            this.save({ flushOnQuit: value });
-          }),
-      );
-
-    new Setting(containerEl)
-      .setName(t('flushOnInterval'))
-      .setDesc(t('flushOnIntervalDesc'))
-      .addToggle((toggle) =>
-        toggle
-          .setValue(settings.flushOnInterval === true)
-          .onChange((value) => {
-            this.save({ flushOnInterval: value });
-          }),
-      );
-
-    new Setting(containerEl)
-      .setName(t('perDeviceSettings'))
-      .setDesc(t('perDeviceSettingsDesc'))
-      .addToggle((toggle) =>
-        toggle
-          .setValue(settings.perDeviceSettings === true)
-          .onChange((value) => {
-            this.save({ perDeviceSettings: value });
-          }),
-      );
-
-    new Setting(containerEl)
-      .setName(t('flushIntervalMinutes'))
-      .setDesc(t('flushIntervalMinutesDesc'))
-      .addText((text_) =>
-        text_
-          .setPlaceholder('5')
-          .setValue(String(settings.flushIntervalMinutes ?? 5))
-          .onChange((value) => {
-            const parsed = Number.parseInt(value, 10);
-            // 少于一分钟的写盘频率没有意义 / sub-minute flush intervals are not useful.
-            const minutes = Number.isFinite(parsed) ? Math.max(1, parsed) : 5;
-            this.save({ flushIntervalMinutes: minutes });
-          }),
-      );
-
-    containerEl = sections.get('appearance')!;
-    new Setting(containerEl).setName('顶栏按钮标签显示时机').addDropdown(dropdown => dropdown.addOptions({ always: '始终显示', interactive: '仅在选中和浮动/长按时显示', selected: '仅在选中时显示', held: '仅在浮动/长按时显示', never: '不显示' }).setValue(settings.panelLabelMode).onChange(value => { this.save({ panelLabelMode: value }); }));
-    // display ──────────────────────────────────────────────────
-    new Setting(containerEl)
-      .setName(t('displayMode'))
-      .setDesc(t('displayModeDesc'))
-      .addDropdown((dropdown) =>
-        dropdown
-          .addOption('compact', t('displayCompact'))
-          .addOption('precise', t('displayPrecise'))
-          .setValue(settings.timeDisplayMode)
-          .onChange((value) => {
-            this.save({ timeDisplayMode: value });
-          }),
-      );
-
-    new Setting(containerEl)
-      .setName(t('useIconize'))
-      .setDesc(t('useIconizeDesc'))
-      .addToggle((toggle) =>
-        toggle.setValue(settings.useIconize !== false).onChange((value) => {
-          this.save({ useIconize: value });
-        }),
-      );
-
-    // status bar ────────────────────────────────────────────────
-    //
-    //  Four dropdowns over one shared selection. Each offers everything except what the
-    //  other slots hold, so the same duration cannot be pinned twice — and re-rendering the
-    //  whole tab on every change is what keeps the other three in step.
-    new Setting(containerEl)
-      .setName(t('settingStatusBar'))
-      .setDesc(t('settingStatusBarDesc'))
-      .setHeading();
-
-    // 桌面端的纯图标模式；移动端不看这个开关（那里始终只有一个图标）
-    // The desktop icon-only mode. Mobile ignores it — there is only ever one icon there.
-    new Setting(containerEl)
-      .setName(t('settingStatusBarIcons'))
-      .setDesc(t('settingStatusBarIconsDesc'))
-      .addToggle((toggle) =>
-        toggle.setValue(settings.statusBarIconsOnly === true).onChange((value) => {
-          this.save({ statusBarIconsOnly: value });
-        }),
-      );
-
-    const slots = normalizeSelection(settings.statusBarMetrics);
-    slots.forEach((value, index) => {
-      new Setting(containerEl)
-        .setName(t('statusBarSlot').replace('{n}', String(index + 1)))
-        .addDropdown((dropdown) => {
-          dropdown.addOption('', t('statusBarNone'));
-          for (const id of optionsForSlot(slots, index)) {
-            const metric = metricById(id);
-            if (metric) dropdown.addOption(id, t(metric.labelKey));
-          }
-          dropdown.setValue(value).onChange((next) => {
-            const updated = normalizeSelection(this.deps.settings().statusBarMetrics);
-            updated[index] = next;
-            this.save({ statusBarMetrics: updated }, () => { this.display(); });
-          });
-        });
-    });
-
-    containerEl = sections.get('filters')!;
-    // filtering ────────────────────────────────────────────────
-    new Setting(containerEl)
-      .setName(t('filterMode'))
-      .setDesc(t('filterModeDesc'))
-      .addDropdown((dropdown) =>
-        dropdown
-          .addOption('blacklist', t('filterModeBlacklist'))
-          .addOption('whitelist', t('filterModeWhitelist'))
-          .setValue(settings.filterMode)
-          .onChange((value) => {
-            this.save({ filterMode: value });
-          }),
-      );
-
-    new Setting(containerEl)
-      .setName(t('filterPatterns'))
-      .setDesc(t('filterPatternsDesc'))
-      .addTextArea((text) => {
-        text.inputEl.rows = 6;
-        text
-          .setValue(settings.filterPatterns)
-          .onChange((value) => {
-            this.save({ filterPatterns: value });
-          });
+    if (views.length)
+      groups.push({
+        type: 'group',
+        heading: t('ignoredKnownViews'),
+        items: [
+          { name: t('ignoredKnownViewsDesc') },
+          ...views.map((view): SettingDefinition => ({
+            id: view,
+            name: pluginViewLabel(view),
+            desc: view,
+            render: (row) => {
+              row.addToggle((toggle) =>
+                toggle.setValue(!ignored.includes(view)).onChange((enabled) => this.changeIgnored(view, !enabled)),
+              );
+            },
+          })),
+        ],
       });
-
-    this.renderIgnoreSection(containerEl, settings);
-
-    containerEl = sections.get('storage')!;
-    // storage ─────────────────────────────────────────────────
-    new Setting(containerEl)
-      .setName(t('dataPath'))
-      .setDesc(t('dataPathDesc'))
-      .addText((text) =>
-        text.setValue(settings.dataFilePath).onChange((value) => {
-          this.save({ dataFilePath: value.trim() });
-        }),
-      );
-
-    //  The "no migration" fact is stated plainly: historical data must not be touched, and
-    //  a vague note would leave the user assuming their old records were carried over.
-    containerEl.createEl('p', {
-      cls: 'setting-item-description',
-      text:
-        `当前库 / Current database: ${this.deps.databasePath()}\n` +
-        `旧数据文件 / Legacy data file: ${this.deps.legacyPath()}（不会被读取或迁移 / never read or migrated）\n` +
-        `新库从空开始，只记录从此以后的使用。旧文件原样保留，需要时请自行处置。\n` +
-        `The database starts empty and records only what happens from now on; the old file is left exactly as it is.`,
-    });
+    if (entries.length)
+      groups.push({
+        type: 'group',
+        heading: t('ignoredEntries'),
+        items: entries.map((entry) => ({
+          id: entry,
+          name: entry.replace(/\/+$/, ''),
+          desc: entry.endsWith('/') ? t('ignoredFolderTag') : t('ignoredNoteTag'),
+          render: (row) => {
+            row.addExtraButton((button) =>
+              button
+                .setIcon('rotate-ccw')
+                .setTooltip(t('ignoredRemove'))
+                .onClick(() => this.changeIgnored(entry, false)),
+            );
+          },
+        })),
+      });
+    return groups;
   }
 
+  private formatRows(settings: PluginSettings): SettingDefinition[] {
+    const labels: Record<StorageFormat, [string, string]> = {
+      markdown: ['Markdown 正文', '按天汇总，用 emoji 与行内字段展示；支持 Dataview / Datacore 查询。'],
+      'markdown-yaml': ['Markdown + YAML（Bases）', '每条记录一个带属性的文件，生成对应 Bases 表格。'],
+      sqlite: ['SQLite', '输出本设备的 SQLite 文件。'],
+    };
+    const selected = new Set(settings.storageFormats);
+    return STORAGE_FORMATS.map((format) => ({
+      name: labels[format][0],
+      desc: labels[format][1],
+      render: (row) => {
+        row.addToggle((toggle) =>
+          toggle.setValue(selected.has(format)).onChange((enabled) => {
+            if (!enabled && selected.size === 1 && selected.has(format)) {
+              toggle.setValue(true);
+              new Notice('请至少保留一种保存方式');
+              return;
+            }
+            if (enabled) selected.add(format);
+            else selected.delete(format);
+            this.save({ storageFormats: STORAGE_FORMATS.filter((item) => selected.has(item)) });
+          }),
+        );
+      },
+    }));
+  }
+
+  /** 原生子页共用搜索索引和渲染定义 / Native pages share one definition for rendering and search. */
+  override getSettingDefinitions(): SettingDefinitionItem[] {
+    const s = this.deps.settings();
+    const toggle = (
+      name: string,
+      desc: string,
+      value: boolean,
+      change: (enabled: boolean) => void,
+    ): SettingDefinition => ({
+      name,
+      desc,
+      render: (row) => {
+        row.addToggle((input) => input.setValue(value).onChange(change));
+      },
+    });
+    const select = (
+      name: string,
+      desc: string,
+      options: Record<string, string>,
+      value: string,
+      change: (next: string) => void,
+    ): SettingDefinition => ({
+      name,
+      desc,
+      render: (row) => {
+        row.addDropdown((input) => {
+          input.selectEl.setAttribute('aria-label', name);
+          input.addOptions(options).setValue(value).onChange(change);
+        });
+      },
+    });
+    const slots = normalizeSelection(s.statusBarMetrics);
+    const metrics = slots.map((value, index) => {
+      const options: Record<string, string> = { '': t('statusBarNone') };
+      for (const id of optionsForSlot(slots, index)) {
+        const metric = metricById(id);
+        if (metric) options[id] = t(metric.labelKey);
+      }
+      return select(t('statusBarSlot').replace('{n}', String(index + 1)), '', options, value, (next) => {
+        const updated = normalizeSelection(this.deps.settings().statusBarMetrics);
+        updated[index] = next;
+        this.save({ statusBarMetrics: updated }, () => this.refresh());
+      });
+    });
+
+    return [
+      {
+        type: 'page',
+        id: 'general',
+        name: '计时与追踪',
+        desc: '功能开关、自动开始与文档追踪',
+        items: [
+          toggle(
+            t('settingDocumentTracking'),
+            t('settingDocumentTrackingDesc'),
+            s.documentTrackingEnabled !== false,
+            (documentTrackingEnabled) => this.save({ documentTrackingEnabled }),
+          ),
+          toggle(
+            t('settingManualTimer'),
+            t('settingManualTimerDesc'),
+            s.manualTimerEnabled !== false,
+            (manualTimerEnabled) => this.save({ manualTimerEnabled }),
+          ),
+          select(
+            t('autoStart'),
+            t('autoStartDesc'),
+            {
+              always: t('autoStartAlways'),
+              'start-only': t('autoStartStartOnly'),
+              'return-only': t('autoStartReturnOnly'),
+              manual: t('autoStartManual'),
+            },
+            s.autoStartMode,
+            (autoStartMode) => {
+              const exitAmbient = this.deps.settings().ambientTracking && autoStartMode !== 'always';
+              this.save(
+                { autoStartMode, ...(exitAmbient ? { ambientTracking: false, singleThreadTracking: true } : {}) },
+                () => {
+                  if (exitAmbient) new Notice(t('ambientExited'));
+                },
+              );
+            },
+          ),
+          {
+            name: t('minRead'),
+            desc: t('minReadDesc'),
+            render: (row) => {
+              row.addText((input) => {
+                input.inputEl.inputMode = 'numeric';
+                input.setValue(String(s.minReadSeconds)).onChange((value) => {
+                  const seconds = Number(value);
+                  if (Number.isSafeInteger(seconds) && seconds >= 0) this.save({ minReadSeconds: seconds });
+                });
+              });
+            },
+          },
+          { name: t('settingCountUnfocusedMoved') },
+          toggle(
+            t('settingMobileMultiWindow'),
+            t('settingMobileMultiWindowDesc'),
+            s.mobileMultiWindow === true,
+            (mobileMultiWindow) => this.save({ mobileMultiWindow }),
+          ),
+          toggle(
+            t('settingCountPluginViews'),
+            t('settingCountPluginViewsDesc'),
+            s.countPluginViewsAsReading !== false,
+            (countPluginViewsAsReading) => this.save({ countPluginViewsAsReading }),
+          ),
+        ],
+      },
+      {
+        type: 'page',
+        id: 'countdown',
+        name: t('settingCountdown'),
+        desc: t('settingCountdownDesc'),
+        items: [
+          toggle('全屏圆环顶部显示过程图', '', s.countdownFocusFlow, (countdownFocusFlow) =>
+            this.save({ countdownFocusFlow }),
+          ),
+          toggle(
+            t('countdownEnabledToggle'),
+            t('countdownEnabledToggleDesc'),
+            s.countdownTimerEnabled !== false,
+            (countdownTimerEnabled) => this.save({ countdownTimerEnabled }),
+          ),
+          toggle(
+            t('countdownPromptNote'),
+            t('countdownPromptNoteDesc'),
+            s.countdownPromptNote === true,
+            (countdownPromptNote) => this.save({ countdownPromptNote }),
+          ),
+        ],
+      },
+      {
+        type: 'page',
+        id: 'storage',
+        name: '数据与保存',
+        desc: '落盘时机与数据库路径',
+        items: [
+          {
+            name: '自动保存与同步',
+            desc: '活动先存本机，增量日志在笔记同步空闲后分批发布。手动保存时才生成所选格式的文件。',
+          },
+          toggle(
+            t('perDeviceSettings'),
+            t('perDeviceSettingsDesc'),
+            s.perDeviceSettings === true,
+            (perDeviceSettings) => this.save({ perDeviceSettings }),
+          ),
+          { type: 'group', heading: '保存方式（至少选择一种）', items: this.formatRows(s) },
+          select(
+            '本设备历史写入方式',
+            '按日合并每 5 分钟尝试发布，所有设备需升级。独立批次兼容旧版。本机模式暂停收发和文件输出，切回同步后会补发积压记录。',
+            { daily: '按日合并', batches: '独立批次', local: '本机保存（暂停同步）' },
+            s.journalMode,
+            (journalMode) => {
+              if (journalMode === 'daily' || journalMode === 'local' || journalMode === 'batches')
+                this.save({ journalMode });
+            },
+          ),
+          toggle(
+            '版本历史',
+            '保留增量恢复标记。关闭不移除同步所需的变更与删除信息。',
+            s.versionHistoryEnabled,
+            (versionHistoryEnabled) => this.save({ versionHistoryEnabled }),
+          ),
+          select(
+            '历史列表条数',
+            '仅限制显示条数，不删除尚可能被离线设备引用的日志。',
+            { '50': '50', '100': '100', '300': '300', '1000': '1000' },
+            String(s.versionHistoryLimit),
+            (value) => this.save({ versionHistoryLimit: Number(value) }),
+          ),
+          {
+            name: '自动同步目录',
+            desc: s.syncRoot + '（请允许此目录参与文件同步；插件自动排除自身数据的活动追踪）',
+          },
+          {
+            name: '旧 SQLite 迁移来源',
+            desc: '首次从此路径只读导入，之后使用本机缓存与同步日志。此路径不会被新版自动覆盖。',
+            render: (row) => {
+              row.addText((input) =>
+                input.setValue(s.dataFilePath).onChange((value) => this.save({ dataFilePath: value.trim() })),
+              );
+            },
+          },
+          { name: '旧 SQLite 来源 / Legacy SQLite source', desc: this.deps.databasePath() },
+          {
+            name: '旧数据文件 / Legacy data file',
+            desc: this.deps.legacyPath() + '（不会被读取或迁移 / never read or migrated）',
+          },
+        ],
+      },
+      {
+        type: 'page',
+        id: 'appearance',
+        name: '显示与顶栏',
+        desc: '时间格式、顶栏标签与状态栏',
+        items: [
+          select(
+            '顶栏按钮标签显示时机',
+            '',
+            {
+              always: '始终显示',
+              interactive: '仅在选中和浮动/长按时显示',
+              selected: '仅在选中时显示',
+              held: '仅在浮动/长按时显示',
+              never: '不显示',
+            },
+            s.panelLabelMode,
+            (panelLabelMode) => this.save({ panelLabelMode }),
+          ),
+          select(
+            t('displayMode'),
+            t('displayModeDesc'),
+            { compact: t('displayCompact'), precise: t('displayPrecise') },
+            s.timeDisplayMode,
+            (timeDisplayMode) => this.save({ timeDisplayMode }),
+          ),
+          toggle(t('useIconize'), t('useIconizeDesc'), s.useIconize !== false, (useIconize) =>
+            this.save({ useIconize }),
+          ),
+          {
+            type: 'group',
+            heading: t('settingStatusBar'),
+            items: [
+              { name: t('settingStatusBarDesc') },
+              toggle(
+                t('settingStatusBarIcons'),
+                t('settingStatusBarIconsDesc'),
+                s.statusBarIconsOnly === true,
+                (statusBarIconsOnly) => this.save({ statusBarIconsOnly }),
+              ),
+              ...metrics,
+            ],
+          },
+        ],
+      },
+      {
+        type: 'page',
+        id: 'filters',
+        name: '过滤与排除',
+        desc: '追踪范围与忽略列表',
+        items: [
+          select(
+            t('filterMode'),
+            t('filterModeDesc'),
+            { blacklist: t('filterModeBlacklist'), whitelist: t('filterModeWhitelist') },
+            s.filterMode,
+            (filterMode) => this.save({ filterMode }),
+          ),
+          {
+            name: t('filterPatterns'),
+            desc: t('filterPatternsDesc'),
+            render: (row) => {
+              row.addTextArea((input) => {
+                input.inputEl.rows = 6;
+                input.setValue(s.filterPatterns).onChange((filterPatterns) => this.save({ filterPatterns }));
+              });
+            },
+          },
+          ...this.ignoredGroups(s),
+        ],
+      },
+    ];
+  }
 }

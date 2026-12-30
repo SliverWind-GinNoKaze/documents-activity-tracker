@@ -9,7 +9,7 @@
  *
  */
 
-import { Platform, MarkdownView, type App, type EventRef, type Plugin } from 'obsidian';
+import { Platform, View, FileView, MarkdownView, type App, type EventRef, type Plugin } from 'obsidian';
 
 import { NON_READING_VIEW_TYPES, pluginViewKey } from '../core/activePath';
 
@@ -29,6 +29,7 @@ const ACTIVITY_THROTTLE_MS = 2000;
 
 /** What the binding needs. */
 export interface BindingDeps {
+  isInternalPath?: (path:string) => boolean;
   mobileMultiWindow?: () => boolean;
   app: App;
   plugin: Plugin;
@@ -88,13 +89,14 @@ export function installBindings(deps: BindingDeps): Binding {
    * resolves to nothing.
    */
   const isOwnViewFocused = (): boolean => {
-    const type = app.workspace.activeLeaf?.view?.getViewType();
+    const type = app.workspace.getActiveViewOfType(View)?.getViewType();
     return !!type && ownViewTypes.has(type);
   };
 
   const getActivePath = (): string | null => {
-    const focused = app.workspace.activeLeaf?.view;
+    const focused = app.workspace.getActiveViewOfType(View);
     if (!focused) return null;
+    if (focused instanceof FileView && focused.file && deps.isInternalPath?.(focused.file.path)) return null;
     if (focused instanceof MarkdownView) return focused.file?.path ?? null;
     const type = focused.getViewType();
     //  插件自己的视图是控制面，不是过程目标 / our own view is a control surface, not a target
@@ -105,6 +107,7 @@ export function installBindings(deps: BindingDeps): Binding {
   const targetOfLeaf = (leaf: import('obsidian').WorkspaceLeaf | null): string | null => {
     const view = leaf?.view;
     if (!view) return null;
+    if (view instanceof FileView && view.file && deps.isInternalPath?.(view.file.path)) return null;
     if (view instanceof MarkdownView) return view.file?.path ?? null;
     const type = view.getViewType();
     if (!type || ownViewTypes.has(type) || NON_READING_VIEW_TYPES.includes(type)) return null;
@@ -122,13 +125,14 @@ export function installBindings(deps: BindingDeps): Binding {
 
   const getActiveTitle = (): string | null => {
     //  目标就是焦点视图，标题也取它自己的 / the target is the focused view, so is its title
-    return app.workspace.activeLeaf?.view?.getDisplayText().trim() || null;
+    return app.workspace.getActiveViewOfType(View)?.getDisplayText().trim() || null;
   };
 
   const getOpenPaths = (): string[] => {
     const paths: string[] = [];
     app.workspace.iterateAllLeaves((leaf) => {
       const view = leaf.view;
+      if (view instanceof FileView && view.file && deps.isInternalPath?.(view.file.path)) return;
       if (view instanceof MarkdownView && view.file) { paths.push(view.file.path); return; }
       //  插件视图没有文件，但它所在的叶子是「这个目标还开着」的证据。并行记录下每一个打开的
       // 可阅读视图都要算，而不是只算当前活动的那个。
@@ -190,7 +194,7 @@ export function installBindings(deps: BindingDeps): Binding {
    * the write — the WebView may be frozen immediately afterwards and an async write queued behind it
    * would never run.
    */
-  let suspended: boolean | null = document.visibilityState === 'hidden' ? true : null;
+  let suspended: boolean | null = activeDocument.visibilityState === 'hidden' ? true : null;
   /**
    * 页面是否真的不可见 / whether the page itself is hidden.
    *
@@ -202,17 +206,19 @@ export function installBindings(deps: BindingDeps): Binding {
    * which is not recorded. The two are tracked separately: blur then minimize must add an ignored
    * boundary, while minimize then blur must not downgrade it back to "away".
    */
-  let pageHidden = document.visibilityState === 'hidden';
+  let pageHidden = activeDocument.visibilityState === 'hidden';
+  /** 桌面端挂起/恢复串行队列：避免快速 blur→focus 因 await setSplitReading 乱序覆盖焦点 / serialize desktop suspend/resume so rapid blur→focus cannot invert order. */
+  let desktopFocusChain: Promise<void> = Promise.resolve();
   const mobile = new MobileActivity();
-  mobile.visible = document.visibilityState === 'visible';
-  mobile.focused = document.hasFocus();
+  mobile.visible = activeDocument.visibilityState === 'visible';
+  mobile.focused = activeDocument.hasFocus();
   let nativeRevision = 0;
 
   const setSuspended = (next: boolean, reason: MobileActivitySignal): void => {
     if (destroyed) return;
     if (Platform.isMobile) {
       mobile.update(reason, next, {
-        visible: document.visibilityState === 'visible', focused: document.hasFocus(),
+        visible: activeDocument.visibilityState === 'visible', focused: activeDocument.hasFocus(),
       });
       if (reason.startsWith('capacitor-')) nativeRevision++;
       const background = mobile.background(deps.mobileMultiWindow?.() === true);
@@ -227,7 +233,7 @@ export function installBindings(deps: BindingDeps): Binding {
     }
     //  页面仍 hidden 时的 window-focus 不是恢复：等 visibilitychange 或 pageshow。
     //  A window-focus while the page is still hidden is not a resume; wait for visibilitychange or pageshow.
-    if (reason === 'window-focus' && document.visibilityState === 'hidden') return;
+    if (reason === 'window-focus' && activeDocument.visibilityState === 'hidden') return;
     const hiddenSignal = reason === 'visibility-hidden' || reason === 'pagehide' || reason === 'page-freeze';
     const visibleSignal = reason === 'visibility-visible' || reason === 'pageshow'
       || reason === 'page-resume' || reason === 'window-focus';
@@ -241,14 +247,22 @@ export function installBindings(deps: BindingDeps): Binding {
       pageHidden ? 'hidden' : 'visible');
 
     if (next) {
-      void service
-        .setSplitReading(false)
-        .then(() => service.onWindowFocusChange(false, pageHidden))
-        .then(() => service.flushPendingWrites())
+      const hiddenSnapshot = nextPageHidden;
+      desktopFocusChain = desktopFocusChain
+        .then(() => {
+          if (destroyed) return;
+          return service
+            .setSplitReading(false)
+            .then(() => service.onWindowFocusChange(false, hiddenSnapshot))
+            .then(() => service.flushPendingWrites());
+        })
         .catch((error: unknown) => log.warn('[RTT] 挂起处理失败 / suspend handling failed:', error));
     } else {
-      void service
-        .onWindowFocusChange(true, false)
+      desktopFocusChain = desktopFocusChain
+        .then(() => {
+          if (destroyed) return;
+          return service.onWindowFocusChange(true, false);
+        })
         .catch((error: unknown) => log.warn('[RTT] 恢复处理失败 / resume handling failed:', error));
     }
   };
@@ -261,13 +275,13 @@ export function installBindings(deps: BindingDeps): Binding {
     //  最小化通常先 blur 再 hidden；若 blur 时页面已经不可见，直接按隐藏处理，不先写一段「离开」。
     //  Minimizing usually blurs before hiding; if the page is already hidden at blur time, treat it as
     //  hidden directly instead of opening a brief "away" boundary first.
-    setSuspended(true, document.visibilityState === 'hidden' ? 'visibility-hidden' : 'window-blur');
+    setSuspended(true, activeDocument.visibilityState === 'hidden' ? 'visibility-hidden' : 'window-blur');
   });
 
   //  Minimising or switching virtual desktops fires visibilitychange but not blur
-  plugin.registerDomEvent(document, 'visibilitychange', () => {
-    if (document.visibilityState !== 'visible') setSuspended(true, 'visibility-hidden');
-    else setSuspended(!document.hasFocus(), 'visibility-visible');
+  plugin.registerDomEvent(activeDocument, 'visibilitychange', () => {
+    if (activeDocument.visibilityState !== 'visible') setSuspended(true, 'visibility-hidden');
+    else setSuspended(!activeDocument.hasFocus(), 'visibility-visible');
   });
 
   //  Page Lifecycle：后台标签页被冻结时触发，移动端 WebView 的"退到后台/锁屏"也会走到这里。
@@ -277,10 +291,10 @@ export function installBindings(deps: BindingDeps): Binding {
   //  whether Capacitor is wired up.
   //  `freeze`/`resume` 属于 Page Lifecycle，尚未进 TS 的 DocumentEventMap
   //  Page Lifecycle events are not in TS's DocumentEventMap yet
-  plugin.registerDomEvent(document, 'freeze' as keyof DocumentEventMap, () => {
+  plugin.registerDomEvent(activeDocument, 'freeze' as keyof DocumentEventMap, () => {
     setSuspended(true, 'page-freeze');
   });
-  plugin.registerDomEvent(document, 'resume' as keyof DocumentEventMap, () => {
+  plugin.registerDomEvent(activeDocument, 'resume' as keyof DocumentEventMap, () => {
     setSuspended(false, 'page-resume');
   });
 
@@ -378,7 +392,7 @@ export function installBindings(deps: BindingDeps): Binding {
 
   // user activity ───────────────────────────────────────────
   for (const type of ['mousedown', 'keydown', 'mousemove', 'touchstart', 'wheel'] as const) {
-    plugin.registerDomEvent(document, type, reportActivity, { passive: true });
+    plugin.registerDomEvent(activeDocument, type, reportActivity, { passive: true });
   }
 
   // heartbeat ──────────────────────────────────────────────────
@@ -403,8 +417,8 @@ export function installBindings(deps: BindingDeps): Binding {
   const syncStartupState = (): void => {
     if (destroyed) return;
     try {
-      if (Platform.isMobile) setSuspended(!document.hasFocus(), 'startup');
-      else void service.onWindowFocusChange(document.hasFocus(), document.visibilityState === 'hidden');
+      if (Platform.isMobile) setSuspended(!activeDocument.hasFocus(), 'startup');
+      else void service.onWindowFocusChange(activeDocument.hasFocus(), activeDocument.visibilityState === 'hidden');
     } catch (error) {
       log.warn('[RTT][binding] 初始焦点探测失败 / initial focus probe failed:', error);
     }
@@ -414,7 +428,8 @@ export function installBindings(deps: BindingDeps): Binding {
     //  On enable the active leaf may not exist yet; the current file is used as a one-off fallback
     //  so "always" does not wait for a tab switch.
     try {
-      void service.autoStartStartup(app.workspace.getActiveFile()?.path ?? null);
+      const path = app.workspace.getActiveFile()?.path;
+      void service.autoStartStartup(path && !deps.isInternalPath?.(path) ? path : null);
     } catch (error) {
       log.warn('[RTT][binding] 初始路径对齐失败 / initial path sync failed:', error);
     }

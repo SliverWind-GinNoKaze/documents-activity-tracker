@@ -314,4 +314,27 @@ describe('心跳断层 / a frozen gap in the heartbeat', () => {
     expect(types).not.toContain('blur');
     expect(types).not.toContain('focus');
   });
+
+  it('失焦期间发生断层恢复后不写 focus，避免把后续失焦误算成专注', async () => {
+    const ctx = gapSetup();
+    await ctx.service.startCurrent();
+    ctx.clock.advanceSeconds(1);
+    await ctx.service.tick();
+
+    // 窗口失焦后发生超过 90 秒的休眠断层，恢复时窗口仍处于失焦态
+    await ctx.service.onWindowFocusChange(false);
+    ctx.clock.advanceSeconds(1);
+    await ctx.service.tick();
+    ctx.clock.advanceSeconds(300);
+    await ctx.service.tick();
+
+    // 继续失焦 20 秒，绝不能因为断层收尾误写 focus 而被算成专注
+    ctx.clock.advanceSeconds(20);
+    await ctx.service.tick();
+
+    const events = ctx.history.getEvents();
+    expect(events.some((event) => event.type === 'focus')).toBe(false);
+    const durations = computeSessionDurations(events, ctx.clock.now(), true);
+    expect(durations.activeSeconds).toBeLessThan(5);
+  });
 });

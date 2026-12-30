@@ -13,13 +13,13 @@
 /* 侧栏顶部的图标 + 文字切换按钮 / icon-plus-label panel buttons */
 .rtt-panel-tabs {
     display: flex;
-    /* 四个标签在手机宽度下放不进一行：允许折行，而不是把文字压出按钮之外
-       Four tabs do not fit one row at phone width: wrap instead of spilling the text out of the button */
-    flex-wrap: wrap;
+    /* 页面入口按内容收缩；不足时横向滚动 / Content-sized navigation scrolls when space is limited. */
+    flex-wrap: nowrap;
+    justify-content: flex-start;
     gap: 6px;
     margin-bottom: 12px;
     padding: 3px;
-    background: var(--background-secondary);
+    background: transparent;
     border-radius: 8px;
 
     /* 吸顶 / pinned to the top.
@@ -38,7 +38,7 @@
 }
 
 .rtt-panel-tab {
-    flex: 1 1 0;
+    flex: 0 0 auto;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -64,14 +64,13 @@
 
 .rtt-panel-tab:hover {
     color: var(--text-normal);
-    background: var(--background-modifier-hover);
+    background: transparent;
 }
 
-/* 选中标签用淡强调底而不是整块实色：四格里的一个实色块会把其它入口全压下去
-   A tinted fill instead of a solid accent: one saturated cell overwhelms the other three. */
+/* 选中态保持透明，用下边框识别 / Selected navigation stays transparent and uses an underline. */
 .rtt-panel-tab.is-active {
     color: var(--text-accent);
-    background: color-mix(in srgb, var(--interactive-accent) 14%, transparent);
+    background: transparent;
     font-weight: var(--font-medium);
 }
 
@@ -587,7 +586,7 @@ body.is-mobile .rtt-live-task-actions .rtt-icon-btn { width: 28px; height: 28px;
 
 /* 双击标记名即可改名 / double-click the mark's name to rename it */
 .rtt-flag-label.is-editable { cursor: text; }
-.rtt-flag-label.is-editable:hover { color: var(--text-normal); text-decoration: underline dotted; text-underline-offset: 2px; }
+.rtt-flag-label.is-editable:hover { color: var(--text-normal); border-block-end: 1px dotted currentColor; }
 .rtt-flag-label.is-empty { color: var(--text-faint); }
 .rtt-flag-name-input { min-width: 9em; max-width: 100%; height: var(--input-height); padding: 0 var(--size-4-1); font-size: var(--font-ui-smaller); }
 .rtt-flag-actions-col { width: 1%; }
@@ -889,7 +888,7 @@ body.is-mobile .rtt-live-task-actions .rtt-icon-btn { width: 28px; height: 28px;
 
 .rtt-statusbar-item {
     display: inline-flex;
-    align-items: baseline;
+    align-items: center;
     gap: 4px;
     padding: 0 2px;
     border-radius: var(--radius-s);
@@ -901,25 +900,12 @@ body.is-mobile .rtt-live-task-actions .rtt-icon-btn { width: 28px; height: 28px;
     color: var(--text-accent);
 }
 
-.rtt-statusbar-label {
-    color: var(--text-muted);
-    font-size: var(--font-ui-smaller);
-}
-
-.rtt-statusbar-item:hover .rtt-statusbar-label {
-    color: inherit;
-}
-
 .rtt-statusbar-value {
     /* 数字每秒变一次，等宽数字避免整行抖动 */
     /* The figure changes every second; tabular digits stop the row jittering */
     font-variant-numeric: tabular-nums;
 }
 
-.rtt-statusbar-empty {
-    color: var(--text-faint);
-    font-size: var(--font-ui-smaller);
-}
 
 /* ── 垂直节点时间轴 / vertical node timeline ─────────────────────────────
  *
@@ -1919,7 +1905,10 @@ span.rtt-live-deduct-value.is-empty { display: none; }
 }
 
 /* 会移动的那条 / the strip that moves */
+.rtt-live-name-track.is-fading { transition: opacity var(--rtt-fade-time) ease; }
+.rtt-live-name-track.is-faded { opacity: 0; }
 .rtt-live-name-track {
+    transform: translateX(var(--rtt-scroll-x, 0px));
     display: inline-block;
     white-space: nowrap;
     will-change: transform;
@@ -2025,7 +2014,7 @@ button.rtt-live-deduct-value.clickable-icon:focus-visible {
     /* 两列各自从顶部开始排，不互相拉伸 */
     /* Each column starts at the top and does not stretch to match the other */
     align-items: start;
-    column-gap: 18px;
+    gap: 0 18px;
 }
 
 /* 列内的最后一块不要留多余的底部间距 / no trailing gap at the bottom of a column */
@@ -2296,30 +2285,34 @@ body.is-mobile .workspace-leaf-content[data-type="documents-activity-tracker-sid
     text-align: center;
 }
 
-/* ── 面板标签：窄侧栏 2×2、宽侧栏一行 / panel tabs: 2×2 when narrow, one row when wide ──
- *
- * 四个标签在 330px 的侧栏里放不进一行，原先折行后最后一个会独占整行（301px 的大按钮），
- * 看起来像另一个按钮。改成网格：窄时 2×2，宽时一行四个，任何一格都不会被拉成整行。
- *
- * Four tabs do not fit one row at a 330px sidebar, and plain wrapping stretched the last one across
- * the whole row (a 301px lone button). A grid keeps them even: 2×2 when narrow, one row of four when
- * wide, and no cell ever stretches into a full-width bar.
- */
-.rtt-panel-tabs {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-}
-
-/* 菜单行：左侧透明图标按钮 + 右侧面板菜单 / menu row: transparent icons, then the panel menu */
-.rtt-panel-head {
+/* 吸顶时整行遮挡滚动内容 / Cover scrolling content across the whole pinned row. */
+.rtt-panel-sticky {
     position: sticky;
     top: 0;
     z-index: 3;
+    margin-bottom: 12px;
+}
+
+.rtt-panel-head {
     display: flex;
     align-items: stretch;
     gap: 6px;
-    margin-bottom: 12px;
-    background: var(--background-primary);
+    background-color: var(--rtt-toolbar-fill, var(--rtt-toolbar-surface, var(--background-primary)));
+}
+
+@supports (color: rgb(from black r g b / 1)) {
+    .rtt-panel-sticky { --rtt-toolbar-surface: rgb(from var(--background-primary) r g b / 1); }
+}
+
+@supports (container-type: scroll-state) {
+    .rtt-panel-sticky {
+        container-type: scroll-state;
+        container-name: rtt-toolbar;
+    }
+    .rtt-panel-head { --rtt-toolbar-fill: transparent; }
+    @container rtt-toolbar scroll-state(stuck: top) {
+        .rtt-panel-head { --rtt-toolbar-fill: var(--rtt-toolbar-surface, var(--background-primary)); }
+    }
 }
 
 .rtt-panel-head > .rtt-panel-tabs {
@@ -2327,12 +2320,17 @@ body.is-mobile .workspace-leaf-content[data-type="documents-activity-tracker-sid
     position: static;
     top: auto;
     z-index: auto;
-    flex: 1 1 auto;
+    flex: 0 1 auto;
     min-width: 0;
     margin-bottom: 0;
 }
 
+.rtt-panel-tool-actions { display: flex; align-items: center; gap: 2px; }
+.rtt-panel-tools > .rtt-panel-more { display: none; }
+.is-toolbar-compact .rtt-panel-tool-actions { display: none; }
+.is-toolbar-compact .rtt-panel-tools > .rtt-panel-more { display: flex; }
 .rtt-panel-tools {
+    margin-inline-start: auto;
     display: flex;
     align-items: center;
     gap: 2px;
@@ -2358,9 +2356,6 @@ body.is-mobile .workspace-leaf-content[data-type="documents-activity-tracker-sid
     background: var(--interactive-accent);
 }
 
-.view-content.is-wide .rtt-panel-tabs {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-}
 
 
 /* ── 热力图的选中标记 / heatmap selection markers ─────────────────────────
@@ -2792,7 +2787,7 @@ body:not(.is-mobile) .view-content.is-overview.is-wide .rtt-stats-bar.is-dense >
 .rtt-settings-heading .setting-item-control { order: -1; flex: 0 0 auto; margin-inline-end: var(--size-4-2); }
 
 /* 缩小过程条，短时长独立显示 / Compact phase bars and readable short durations. */
-.rtt-phase-drag { cursor: grab; touch-action: none; -webkit-user-select: none; user-select: none; }
+.rtt-phase-drag { cursor: grab; touch-action: auto; -webkit-user-select: none; user-select: none; }
 .is-reordering .rtt-phase-drag { cursor: grabbing; }
 .is-dragging { opacity: .65; }
 .is-drop-target { outline: 2px dashed var(--interactive-accent); outline-offset: 3px; }
@@ -2814,12 +2809,12 @@ body:not(.is-mobile) .view-content.is-overview.is-wide .rtt-stats-bar.is-dense >
 .rtt-phase-probe-tip { height: var(--phase-check-size); display: flex; }
 .rtt-phase-probe-tip svg { width: var(--phase-check-size); height: var(--phase-check-size); fill: currentColor; }
 .rtt-phase-accessible-progress { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
-.rtt-phase-flow .rtt-phase-drag { position: absolute; inset: -22px auto auto 0; height: 20px; }
+
 .rtt-phase-cell:has(.rtt-phase-drag:focus-visible) { outline: 2px solid var(--interactive-accent); }
 
 /* 周期标注独立于色条 / Phase captions remain separate from proportional bars. */
 .rtt-phase-captions { display: flex; flex-wrap: wrap; gap: 8px; width: 100%; max-width: 850px; }
-.rtt-phase-caption { --phase-surface: var(--phase-color); --phase-text-surface: var(--phase-surface); position: relative; isolation: isolate; flex: var(--caption-weight, 1) 1 0; min-inline-size: min(100%, 100px); max-inline-size: 100%; display: flex; gap: 8px; align-items: center; padding: 10px; border-radius: 6px; background: transparent; color: var(--text-normal); }
+.rtt-phase-caption { --phase-surface: var(--phase-color); --phase-text-surface: var(--phase-surface); position: relative; isolation: isolate; flex: 0 0 var(--caption-size, 124px); min-inline-size: min(100%, 100px); max-inline-size: 100%; display: flex; gap: 8px; align-items: center; padding: 10px; border-radius: 6px; background: transparent; color: var(--text-normal); }
 .rtt-phase-number { font-size: 32px; line-height: 1; flex: none; }
 .rtt-phase-caption-body { min-width: 0; display: flex; flex-direction: column; justify-content: center; gap: 1px; }
 .rtt-phase-name { overflow-wrap: anywhere; font-weight: 600; line-height: 1.15; }
@@ -2863,3 +2858,16 @@ body:not(.is-mobile) .view-content.is-overview.is-wide .rtt-stats-bar.is-dense >
 /* 全屏状态图标随圆环文字缩放，不影响周期卡片 / Scale fullscreen ring state icons with text, without changing phase cards. */
 .rtt-focus-overlay .rtt-stopwatch .rtt-state-icon { width: .75em; height: .75em; flex: 0 0 .75em; }
 .rtt-focus-overlay .rtt-stopwatch .rtt-state-icon svg { width: 100%; height: 100%; flex: none; }
+
+/* 超时仅改变最后阶段，手动结束前持续计时 / Overtime marks the final phase until manually stopped. */
+.rtt-phase-caption.is-overtime { --phase-surface: var(--color-yellow); }
+.rtt-phase-cell.is-overtime { --phase-color: var(--color-yellow); --rtt-phase-completed-color: var(--color-yellow); }
+.rtt-stopwatch.is-overtime .rtt-stopwatch-ring { --interactive-accent: var(--color-yellow); }
+.rtt-stopwatch-state.is-overtime .rtt-state-icon { display: inline-flex; color: var(--color-yellow); }
+.rtt-stopwatch-state.is-overtime .rtt-state-phase { color: var(--color-yellow); }
+.rtt-countdown-stop.is-overtime { color: var(--color-yellow); outline: 2px solid var(--color-yellow); animation: rtt-overtime-stop 1s ease-in-out infinite alternate; }
+@keyframes rtt-overtime-stop { from { opacity: 1; } to { opacity: .45; } }
+@media (prefers-reduced-motion: reduce) { .rtt-countdown-stop.is-overtime { animation: none; } }
+
+.rtt-phase-caption.is-dragging { outline: 2px solid var(--interactive-accent); outline-offset: 2px; }
+.rtt-export-records { max-height: 45vh; overflow: auto; }

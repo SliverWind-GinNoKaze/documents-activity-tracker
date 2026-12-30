@@ -143,14 +143,14 @@ function sessionIntervals(
   }> = [];
   if (times.length < 2) return out;
 
-  const sessionStart = times[0]!;
+  const sessionStart = times[0];
 
   for (let i = 0; i < times.length - 1; i++) {
-    const channel = channelOf(session[times[i]!]);
+    const channel = channelOf(session[times[i]]);
     if (!channel) continue;
 
-    const from = parseAbsolute(times[i]!);
-    const to = parseAbsolute(times[i + 1]!);
+    const from = parseAbsolute(times[i]);
+    const to = parseAbsolute(times[i + 1]);
     if (!from || !to) continue;
 
     const startAbs = absoluteOf(from);
@@ -208,7 +208,7 @@ export function buildRecordDayRows(
         const startMinute = cursor - (dayStartAbs + hour * 60);
         const durationMinutes = sliceEnd - cursor;
 
-        rows[hour]!.segments.push({
+        rows[hour].segments.push({
           channel: interval.channel,
           startMinute,
 
@@ -216,7 +216,7 @@ export function buildRecordDayRows(
           clipped: durationMinutes < endAbs - startAbs - 1e-9 || sliceEnd < hourEndAbs,
           sessionStart: interval.sessionStart,
         });
-        rows[hour]!.totalMinutes += durationMinutes;
+        rows[hour].totalMinutes += durationMinutes;
 
         cursor = sliceEnd;
       }
@@ -239,6 +239,7 @@ export function buildRecordDayRows(
 export function buildDocumentDayRows(
   readTimeLines: Iterable<readonly SessionStateMap[]>,
   day: string,
+  rowsFor = buildRecordDayRows,
 ): RecordHourRow[] {
   const rows: RecordHourRow[] = Array.from({ length: 24 }, (_, hour) => ({
     hour,
@@ -247,10 +248,10 @@ export function buildDocumentDayRows(
   }));
 
   for (const readTimeLine of readTimeLines) {
-    for (const source of buildRecordDayRows(readTimeLine, day)) {
+    for (const source of rowsFor(readTimeLine, day)) {
       if (source.segments.length === 0) continue;
-      rows[source.hour]!.segments.push(...source.segments);
-      rows[source.hour]!.totalMinutes += source.totalMinutes;
+      rows[source.hour].segments.push(...source.segments);
+      rows[source.hour].totalMinutes += source.totalMinutes;
     }
   }
 

@@ -1,3 +1,4 @@
+import type { StorageFormat } from './storageFormats';
 /**
  * Core type definitions
  *
@@ -32,6 +33,13 @@ export type AttributionPolicy = 'reading' | 'paused' | 'ignored';
  * fields); the last 2 are the new feature toggles. Defaults live in defaults.ts.
  */
 export interface PluginSettings {
+  journalMode: 'daily' | 'batches' | 'local';
+  syncRoot: string;
+  storageFormats: StorageFormat[];
+  saveMarkdown: boolean;
+  saveSqlite: boolean;
+  versionHistoryEnabled: boolean;
+  versionHistoryLimit: number;
   panelLabelMode: string;
   countdownFocusFlow: boolean;
   /** 'blacklist' | 'whitelist' */
@@ -186,7 +194,7 @@ export interface PluginSettings {
   statusBarMetrics: string[];
 
   /**
-   * Desktop: show the status bar entries as icons instead of label + duration.
+   * Desktop: group state icons when enabled, otherwise show one icon and value per metric.
    *
    * Mobile always shows a single icon regardless — there is no room for more.
    */
@@ -231,6 +239,7 @@ export interface PluginSettings {
 
   /** 倒计时功能开关 / countdown feature toggle */
   countdownTimerEnabled: boolean;
+  countdownOvertimeEnabled: boolean;
   /** 'down' | 'pomodoro' | 'interval' */
   countdownMode: CountdownMode;
   /** 倒计时模式的分钟数 / minutes for a plain countdown */
@@ -463,6 +472,7 @@ export function liveDeductionSeconds(file: TimerFileState): number {
  */
 export interface ManualTimerState {
   status: ManualStatus;
+  sessionId?: string;
   /** start timestamp in ms, null when idle */
   startTimestamp: number | null;
   /** local full timestamp string for persistence */
@@ -598,6 +608,7 @@ export interface CountdownPlan {
  */
 export interface CountdownTimerState {
   status: ManualStatus;
+  sessionId?: string;
   /** start timestamp in ms, null when idle */
   startTimestamp: number | null;
   /** local full timestamp for persistence */
@@ -819,7 +830,7 @@ export type TimerAction =
       type: Extract<ActionType, 'FOCUS_FILE'>;
       payload: { filePath: string | null };
     }
-  | { type: Extract<ActionType, 'MANUAL_START'> }
+  | { type: Extract<ActionType, 'MANUAL_START'>; payload?: { sessionId: string } }
   | { type: Extract<ActionType, 'MANUAL_PAUSE'> }
   | { type: Extract<ActionType, 'MANUAL_RESUME'> }
   | { type: Extract<ActionType, 'MANUAL_STOP'> }
@@ -839,7 +850,7 @@ export type TimerAction =
   | {
       type: Extract<ActionType, 'COUNTDOWN_START'>;
       /** 方案在这里冻结 / the plan is frozen here */
-      payload: { plan: CountdownPlan };
+      payload: { plan: CountdownPlan; sessionId?: string };
     }
   | {
       type: Extract<ActionType, 'MANUAL_RESTORE'>;
@@ -855,6 +866,7 @@ export type TimerAction =
       payload: {
         startTimestamp: number;
         startedAt: string;
+        sessionId?: string;
         pausedMs: number;
         pauses: ManualPause[];
         flags: ManualFlag[];
@@ -865,6 +877,7 @@ export type TimerAction =
       payload: {
         startTimestamp: number;
         startedAt: string;
+        sessionId?: string;
         pausedMs: number;
         pauses: ManualPause[];
         flags: ManualFlag[];
@@ -991,10 +1004,7 @@ export interface SwitchTimelineEvent {
   toState?: string;
 }
 
-export type TimelineEvent =
-  | FileTimelineEvent
-  | DiscardTimelineEvent
-  | SwitchTimelineEvent;
+export type TimelineEvent = (FileTimelineEvent | DiscardTimelineEvent | SwitchTimelineEvent) & { syncId?: string; syncDevice?: string; syncSequence?: number };
 
 /**
  * Derived per-file view model.

@@ -1,3 +1,9 @@
+import { documentRows, fileDaySeconds } from './documentDay';
+import { frameRefresh } from './frameRefresh';
+import { SyncToolsModal } from './SyncToolsModal';
+import { phaseCaptionWidths } from '../core/phaseCaptionLayout';
+import { ActivityExportModal } from './ActivityExportModal';
+import { selectCountdownOvertimeSeconds } from '../core/selectors';
 import { bindPhaseReorder } from './phaseReorder';
 import { chooseFileInterval } from './recordEditActions';
 import { draftForSession, draftForVisit, editsOf, type RecordEditDraft } from '../core/recordEditing';
@@ -31,11 +37,10 @@ import { activityRuns } from '../core/activityRuns';
  * All styling reuses existing classes; no new CSS.
  */
 
-import { DropdownComponent, ItemView, Notice, Setting, setIcon, setTooltip, type WorkspaceLeaf } from 'obsidian';
+import { DropdownComponent, ItemView, Menu, Notice, Setting, setIcon, setTooltip, type WorkspaceLeaf } from 'obsidian';
 
 import { STATUS } from '../core/constants';
 import {
-  durationPartsNonZero,
   formatDurationNonZero,
   formatDurationParts,
   formatLocalFull,
@@ -71,9 +76,9 @@ import {
   accountIntervals,
   dayAccount,
   weekAccount,
-  RecordsCache,
   type AccountInput,
 } from '../core/account';
+import { accountHistory, countdownHistory, invalidateAccountHistory, manualHistory } from './accountHistory';
 import type { ManualSession } from '../core/types';
 import { buildOverviewTracks, type OverviewProcess, type OverviewTrack } from '../core/overviewTracks';
 import { overviewSourceIcon, overviewSourceName, renderOverviewTracks } from './overviewTracks';
@@ -104,7 +109,6 @@ import { ConfirmModal } from './ConfirmModal';
 import { showIgnoreMenu } from './ignoreMenu';
 import { appendDurationParts, setClockTime, setClockTimeMs, setReadTime } from './durationText';
 import {
-  buildFileRecords,
   getTodaySeconds,
   getTodaySessionCount,
 } from '../core/timeline';
@@ -212,6 +216,7 @@ interface LiveNodes {
 
 /** View dependencies. */
 export interface SidebarDeps {
+  sync: () => import('../data/sync/SyncCoordinator').SyncCoordinator | null;
   store: TimerStore;
   history: HistoryStore;
   clock: Clock;
@@ -402,16 +407,16 @@ export class ActivitySidebarView extends ItemView {
     //  The panel switcher lives at the top of the content area rather than in topbar
     //  actions: icon-only glyphs are ambiguous in a narrow sidebar and collapse into the
     //  overflow menu on mobile. See `renderPanelTabs`.
-    this.unsubscribe = this.deps.store.subscribe(() => this.onStateChange());
-    this.register(() => this.unsubscribe?.());
-
-    //  秒表读数是时间戳推导的，不经过任何 dispatch，所以要有自己的刷新。显示毫秒时刷新间隔缩到
-    //  100 毫秒，否则最后三位永远只跳整数 —— 开着毫秒却看不出毫秒，会被当成 bug。
-    //  The readout is timestamp-derived and reaches no dispatch, so it needs its own refresh. With
-    //  milliseconds on, the interval drops to 100ms, or the last three digits would only move in
-    //  whole seconds — which reads as a bug.
-    this.startLiveClock();
-    this.register(() => this.stopLiveClock());
+    const frame = frameRefresh(this.contentEl, () => this.onStateChange(), () => this.liveClockPeriod());
+    const unsubscribe = this.deps.store.subscribe(frame.request);
+    // 折叠或切到其它标签时只暂停绘制。 / Hidden tabs suspend painting only.
+    const Observer = this.contentEl.ownerDocument.defaultView?.IntersectionObserver;
+    const observer = Observer ? new Observer(entries => {
+      for (const entry of entries) frame.setVisible(entry.isIntersecting);
+    }) : null;
+    observer?.observe(this.contentEl);
+    this.unsubscribe = () => { unsubscribe(); observer?.disconnect(); frame.cancel(); };
+    this.register(this.unsubscribe);
 
     this.render();
 
@@ -421,6 +426,10 @@ export class ActivitySidebarView extends ItemView {
     this.widthObserver = new ResizeObserver((entries) => {
       const width = entries[0]?.contentRect.width ?? 0;
       this.contentEl.toggleClass('is-wide', width >= ActivitySidebarView.WIDE_PX);
+      const focused=this.contentEl.ownerDocument.activeElement,compact=width<400;
+      this.contentEl.toggleClass('is-toolbar-compact',compact);
+      if(compact&&focused?.closest('.rtt-panel-tool-actions'))this.contentEl.querySelector<HTMLButtonElement>('.rtt-panel-more')?.focus();
+      else if(!compact&&focused?.hasClass('rtt-panel-more'))this.contentEl.querySelector<HTMLButtonElement>('.rtt-panel-tool-actions button')?.focus();
       this.placeOverviewDetail?.();
     });
     this.widthObserver.observe(this.contentEl);
@@ -438,6 +447,8 @@ export class ActivitySidebarView extends ItemView {
    */
   private eventsCache: TimelineEvent[] = [];
   private eventsRevision = -1;
+  private phaseCaptionObserver: ResizeObserver | null = null;
+  private layoutPhaseCaptions: (() => void) | null = null;
 
   private cachedEvents(): TimelineEvent[] {
     const revision = this.deps.history.getRevision();
@@ -468,45 +479,22 @@ export class ActivitySidebarView extends ItemView {
   } | null = null;
 
 
-  private readonly recordsCache = new RecordsCache();
 
-  /** 当前的读数刷新定时器 / the current readout timer. */
-  private liveTimer: number | null = null;
-
-  /**
-   * 起一个自调度的读数刷新 / start the self-scheduling readout refresh.
-   * 用 setTimeout 而不是 setInterval：间隔要跟着"是否显示毫秒"变，自调度最省事。
-   * A recursive timeout rather than an interval, because the period depends on whether milliseconds
-   * are shown.
-   */
-  private startLiveClock(): void {
-    this.stopLiveClock();
-    const tick = (): void => {
-      this.updateLiveNumbers();
-      this.liveTimer = window.setTimeout(tick, this.liveClockPeriod());
-    };
-    tick();
-  }
-
-  private stopLiveClock(): void {
-    if (this.liveTimer !== null) {
-      window.clearTimeout(this.liveTimer);
-      this.liveTimer = null;
-    }
-  }
 
   /** 读数刷新周期 / how often the readout refreshes. */
   private liveClockPeriod(): number {
     if (this.deps.settings().manualShowMilliseconds !== true) return 1000;
-    if (this.deps.store.getState().manual.status === 'idle') return 1000;
+    if (this.deps.store.getState().manual.status !== 'running') return 1000;
     return this.panel === 'manual' ? 100 : 1000;
   }
 
   override async onClose(): Promise<void> {
     this.closed = true;
-    this.stopLiveClock();
+    this.eventsCache = [];
+    this.eventsRevision = -1;
     this.unsubscribe?.();
     this.unsubscribe = null;
+    this.phaseCaptionObserver?.disconnect();
     this.widthObserver?.disconnect();
     this.widthObserver = null;
     this.nameTicker?.destroy();
@@ -519,6 +507,7 @@ export class ActivitySidebarView extends ItemView {
     this.placeOverviewDetail = null;
     this.liveNodes = {};
     this.liveTaskTimes.clear();
+    this.contentEl.empty();
   }
 
   /**
@@ -528,6 +517,8 @@ export class ActivitySidebarView extends ItemView {
    * state machine and never reach the subscription, so the host calls this explicitly.
    */
   refresh(): void {
+    this.eventsRevision = -1;
+    invalidateAccountHistory(this.deps.history);
     this.signature = '';
     this.render();
   }
@@ -627,7 +618,7 @@ export class ActivitySidebarView extends ItemView {
       selection.spans = visibleSpans;
       setProcessMarkers(parent, visibleSpans);
       this.placeOverviewDetail?.();
-      if (detail) { detail.render(panel, members[0]!); this.placeOverviewDetail?.(); return; }
+      if (detail) { detail.render(panel, members[0]); this.placeOverviewDetail?.(); return; }
 
       const startAbs = Math.min(...visibleSpans.map((span) => span.start));
       const endAbs = Math.max(...visibleSpans.map((span) => span.end));
@@ -635,7 +626,7 @@ export class ActivitySidebarView extends ItemView {
         startMinute: 0,
         durationMinutes: endAbs - startAbs,
         clipped: false,
-        members: members as S[],
+        members: members,
       };
       const info = describe(processBlock, selection.hour);
       renderSegmentDetail(panel, {
@@ -667,7 +658,7 @@ export class ActivitySidebarView extends ItemView {
         if (!panel) return;
 
         //  自动活动按连续过程、手动按同一轮选择 / automatic runs and explicit rounds keep their identities.
-        const group = groupOf(block.members[0]!);
+        const group = groupOf(block.members[0]);
         const selected = shown.flatMap(row => row.segments.map(segment => ({ segment, hour: row.hour })))
           .filter(item => groupOf(item.segment) === group);
         const spans = detail
@@ -753,12 +744,14 @@ export class ActivitySidebarView extends ItemView {
     const parts = [
       this.panel,
       this.day,
+      this.deps.clock.today(),
       settings.documentTrackingEnabled,
       settings.manualTimerEnabled,
       settings.countdownTimerEnabled,
       //  模式只影响倒计时面板里的方案标题，但它属于结构，进签名最省心
       //  The mode only changes the plan caption, but it is structure — simplest to sign it
       settings.countdownMode,
+      settings.countdownOvertimeEnabled,
 
       //  It changes the card count, so it must be in the signature or the structure sticks
       //  It changes every duration shown, so flipping it must recompute at once; without it
@@ -811,10 +804,10 @@ export class ActivitySidebarView extends ItemView {
 
     // the count only shapes the manual panel
     if (this.panel === 'manual') {
-      parts.push(String(this.deps.history.getManualSessions().length));
+      parts.push(String(manualHistory(this.deps.history).length));
     }
     if (this.panel === 'countdown') {
-      parts.push(String(this.deps.history.getCountdownSessions().length));
+      parts.push(String(countdownHistory(this.deps.history).length));
     }
 
     return parts.join('|');
@@ -856,7 +849,10 @@ export class ActivitySidebarView extends ItemView {
         this.countdownFlow?.mounted?.destroy();
         this.countdownFlow = null;
       }
+      this.phaseCaptionObserver?.disconnect();
+      this.layoutPhaseCaptions = null;
       root.empty();
+      root.toggleClass('is-toolbar-compact',this.contentEl.clientWidth<400);
       root.toggleClass('is-overview', this.panel === 'overview');
       this.liveNodes = {};
       this.liveTaskTimes.clear();
@@ -926,8 +922,8 @@ export class ActivitySidebarView extends ItemView {
    * action row collapses into an overflow menu.
    */
   private renderPanelTabs(root: HTMLElement): void {
-    //  菜单右侧只留一个透明的设置齿轮 / only a transparent settings gear sits to the right of the menu
-    const head = root.createDiv({ cls: 'rtt-panel-head' });
+    const sticky = root.createDiv({ cls: 'rtt-panel-sticky' });
+    const head = sticky.createDiv({ cls: 'rtt-panel-head' });
     const picker = head.createDiv({ cls: 'rtt-mobile-panel-picker' });
     const choices: Record<string, string> = { document: t('panelDocument'), manual: t('panelManual'), countdown: t('panelCountdown'), overview: t('panelOverview') };
     new DropdownComponent(picker).addOptions(choices).setValue(this.panel).onChange(value => {
@@ -935,9 +931,10 @@ export class ActivitySidebarView extends ItemView {
     }).selectEl.setAttribute('aria-label', t('viewSelect'));
     const bar = head.createDiv({ cls: 'rtt-panel-tabs' });
     bar.dataset.labels = this.deps.settings().panelLabelMode;
-    let holdTimer: ReturnType<typeof setTimeout> | undefined;
-    bar.addEventListener('pointerdown', () => { holdTimer = setTimeout(() => bar.addClass('is-held'), 500); });
-    for (const event of ['pointerup', 'pointercancel', 'pointerleave']) bar.addEventListener(event, () => { clearTimeout(holdTimer); bar.removeClass('is-held'); });
+    const owner = bar.win;
+    let holdTimer: number | undefined;
+    bar.addEventListener('pointerdown', () => { owner.clearTimeout(holdTimer); holdTimer = owner.setTimeout(() => bar.addClass('is-held'), 500); });
+    for (const event of ['pointerup', 'pointercancel', 'pointerleave']) bar.addEventListener(event, () => { owner.clearTimeout(holdTimer); bar.removeClass('is-held'); });
     bar.setAttribute('role', 'tablist');
 
     const addTab = (panel: Panel, icon: string, label: string): void => {
@@ -964,7 +961,29 @@ export class ActivitySidebarView extends ItemView {
     addTab('overview', 'gauge', t('panelOverview'));
 
     const tools = head.createDiv({ cls: 'rtt-panel-tools' });
-    this.iconButton(tools, 'settings', t('openPluginSettings'), () => this.openPluginSettings(), { ghost: true });
+    tools.setAttribute('role','group');tools.setAttribute('aria-label','页面工具');
+    const actions:Array<{icon:string;label:string;run:()=>void}>=[
+      {icon:'refresh-cw',label:'刷新当前页面',run:()=>{const sync=this.deps.sync();if(!sync){this.refresh();return;}void sync.flush(false).then(()=>this.refresh()).catch((error:unknown)=>new Notice(error instanceof Error?error.message:'刷新失败'));}},
+      {icon:'download',label:'导出所选数据',run:()=>new ActivityExportModal(this.app,this.deps.history,this.deps.clock.nowFull()).open()},
+    ];
+    const sync=this.deps.sync();
+    if(sync)actions.push(
+      {icon:'save',label:'手动保存',run:()=>{void sync.flush().then(()=>new Notice(sync.status.error?'已在本机保存，文件输出或发布有错误':'已保存本机记录和所选格式')).catch((error:unknown)=>new Notice(error instanceof Error?error.message:'保存失败'));}},
+      {icon:'database',label:'数据保存与转换',run:()=>new SyncToolsModal(this.app,sync,this.deps.settings,this.deps.saveSetting).open()},
+      {icon:'history',label:'版本历史',run:()=>new SyncToolsModal(this.app,sync,this.deps.settings,this.deps.saveSetting,true).open()},
+    );
+    actions.push({icon:'settings',label:t('openPluginSettings'),run:()=>this.openPluginSettings()});
+    const expanded=tools.createDiv({cls:'rtt-panel-tool-actions'});
+    for(const action of actions)this.iconButton(expanded,action.icon,action.label,action.run,{ghost:true});
+    const openMenu=(event?:MouseEvent):void=>{
+      const menu=new Menu();for(const action of actions)menu.addItem(item=>item.setTitle(action.label).setIcon(action.icon).onClick(action.run));
+      more.setAttribute('aria-expanded','true');menu.onHide(()=>more.setAttribute('aria-expanded','false'));
+      if(event)menu.showAtMouseEvent(event);else{const rect=more.getBoundingClientRect();menu.showAtPosition({x:rect.right,y:rect.bottom},more.ownerDocument);}
+    };
+    const more=this.iconButton(tools,'ellipsis-vertical','更多操作',()=>openMenu(),{ghost:true});
+    more.addClass('rtt-panel-more');more.setAttribute('aria-haspopup','menu');more.setAttribute('aria-expanded','false');
+    more.addEventListener('keydown',event=>{if(event.key==='ArrowDown'){event.preventDefault();openMenu();}});
+    tools.addEventListener('contextmenu',event=>{event.preventDefault();event.stopPropagation();openMenu(event);});
   }
 
   /** 打开本插件的设置页 / open this plugin's settings tab. */
@@ -1039,12 +1058,7 @@ export class ActivitySidebarView extends ItemView {
 
     //  The records are derived once: the stat grid, the heatmap and the list all read the same
     //  result, so computing twice is both slower and open to disagreeing mid-render.
-    const records = buildFileRecords(
-      this.cachedEvents(),
-      this.deps.clock.now(),
-      todayStr(),
-      { countUnfocused: countsUnfocusedAsReading(settings), countPluginViews: countsPluginViewsAsReading(settings) },
-    );
+    const { records } = accountHistory(this.deps.history, this.deps.clock.now(), this.deps.clock.today());
 
     //  自上而下三段：此刻的数字（四宫格 → 当前状态）、这一天的形状（热力图）、这一天的排名（列表）。
     //  热力图贴着列表，两者说的都是"今天这一天"；当前状态卡与四宫格说的都是"现在"。
@@ -1053,7 +1067,7 @@ export class ActivitySidebarView extends ItemView {
     //  both describe the day — while the card joins the grid as the "right now" block.
     //  上：此刻的数字（四宫格 + 当前状态）；下：这一天的形状与排名
     //  Top: the numbers for now (grid + current session); bottom: the day's shape and ranking
-    this.renderDocumentStats(left, records, settings);
+    this.renderDocumentStats(left);
     if (isAmbientTracking(settings)) {
       //  无感：收起运行卡与计时控件，只留一行弱指示和「接管」入口
       //  Ambient hides the live cards and controls, leaving one quiet line and a takeover entry.
@@ -1107,46 +1121,25 @@ export class ActivitySidebarView extends ItemView {
 
     const nowMs = this.deps.clock.now();
 
-    //  records 只随事件版本变；把推导结果缓存起来，否则每秒都要把整段历史重算一遍
-    //  Records change only with the event revision; caching them keeps the whole log from being
-    //  re-derived every second.
-    const records = this.recordsCache.get(this.deps.history.getRevision(), () =>
-      buildFileRecords(this.cachedEvents(), nowMs, day, {}),
-    );
-
     return {
-      manual: this.deps.history.getManualSessions(),
-      countdown: this.deps.history.getCountdownSessions(),
+      ...accountHistory(this.deps.history, nowMs, day),
       day,
       nowMs,
       policy: { ...policy, pluginViews: countsPluginViewsAsReading(settings) },
       live: lives,
-      records,
     };
   }
 
-  private renderDocumentStats(
-    root: HTMLElement,
-    records: Record<string, FileRecord>,
-    settings: PluginSettings,
-  ): void {
-    //  四条通道并列，不再把"离开"和"暂停"合成一个减号：它们对"刚才在做什么"的回答完全不同。
-    //  Four channels side by side instead of folding away and paused into one deduction: they answer
-    //  "what was I doing" differently.
-    //
-    //  Placeholder zeros: updateLiveNumbers overwrites them before the paint settles.
-    void records;
-    void settings;
-    const week = weekAccount(this.accountInput(todayStr()));
-
+  private renderDocumentStats(root: HTMLElement): void {
+    // 首帧统一填入日、周读数。 / Fill day and week together in the first live paint.
     this.renderStatCards(root, [
       { label: t('statsTodayRead'), seconds: 0, liveKey: 'todayRead' },
       { label: t('statsTodayTotal'), seconds: 0, liveKey: 'todayTotal' },
       { label: t('statsTodayAway'), seconds: 0, liveKey: 'todayAway' },
       { label: t('statsTodayPaused'), seconds: 0, liveKey: 'todayPaused' },
       { label: t('statsTodayIdle'), seconds: 0, liveKey: 'todayIdle' },
-      { label: t('statsWeekRead'), seconds: week.reading, liveKey: 'weekRead' },
-      { label: t('statsWeekTotal'), seconds: week.total, liveKey: 'weekTotal' },
+      { label: t('statsWeekRead'), seconds: 0, liveKey: 'weekRead' },
+      { label: t('statsWeekTotal'), seconds: 0, liveKey: 'weekTotal' },
     ]);
   }
 
@@ -1170,7 +1163,7 @@ export class ActivitySidebarView extends ItemView {
       Object.entries(records)
         .filter(([key]) => !isPluginViewKey(key))
         .map(([, record]) => record.readTimeLine),
-      todayStr(),
+      todayStr(), documentRows,
     );
 
     renderSectionHeading(root, 'flame', t('docHeatmapTitle'));
@@ -1220,7 +1213,6 @@ export class ActivitySidebarView extends ItemView {
   ): void {
     const section = root.createDiv({ cls: 'rtt-heatmap-wrap' });
     const state = this.deps.store.getState();
-    const mode = this.deps.settings().timeDisplayMode;
 
     const card = section.createDiv({ cls: 'rtt-live-card' });
 
@@ -1327,10 +1319,6 @@ export class ActivitySidebarView extends ItemView {
     line3.createSpan({ cls: 'rtt-live-label', text: `${t('statusFileToday')} ` });
     const todayTotal = line3.createSpan({ cls: 'rtt-dur' });
     this.liveNodes.fileToday = todayTotal;
-    appendDurationParts(
-      todayTotal,
-      formatReadTimeParts(record?.readTimeToday ?? 0, mode),
-    );
 
     // 提示属于真实暂停状态，内容聚焦后随卡片一起更新 / the hint follows the actual tool-pause state.
     if (this.deps.service.isWaitingForFocus(filePath)) {
@@ -1543,8 +1531,15 @@ export class ActivitySidebarView extends ItemView {
   private renderTodayList(root: HTMLElement, records: Record<string, FileRecord>): void {
     const mode = this.deps.settings().timeDisplayMode;
 
+    // 共享账本含离开时间，只在展示层按设置扣除。 / Apply the away policy without mutating shared records.
+    const includeAway = countsUnfocusedAsReading(this.deps.settings());
     const rows = Object.entries(records)
       .filter(([key, record]) => !isPluginViewKey(key) && record.readTimeToday > 0)
+      .map(([key, record]): [string, FileRecord] => [key, includeAway ? record : {
+        ...record, readTimeToday: record.readTimeToday - record.unfocusedReadTimeToday,
+        totalReadTime: record.totalReadTime - record.unfocusedReadTime,
+      }])
+      .filter(([, record]) => record.readTimeToday > 0)
       .sort((a, b) => b[1].readTimeToday - a[1].readTimeToday)
       .slice(0, TOP_LIST_ITEMS);
 
@@ -2231,11 +2226,19 @@ export class ActivitySidebarView extends ItemView {
       //  A manual stop asks for a note, as the count-up does; the automatic finish is governed by
       //  the setting, see main.ts
       this.iconButton(bar, 'square', t('manualStop'), () => {
+        const before = this.deps.store.getState().countdown;
+        const keepOvertime = this.deps.settings().countdownOvertimeEnabled;
+        if (keepOvertime && before.status === 'running') this.deps.countdown.pause();
         this.deps.promptNote((note) => {
-          if (note === null) return;
+          const current = this.deps.store.getState().countdown;
+          if (current.startTimestamp !== before.startTimestamp || current.plan !== before.plan) return;
+          if (note === null) {
+            if (keepOvertime && before.status === 'running') this.deps.countdown.resume();
+            return;
+          }
           void this.deps.countdown.stop(note).then(() => this.render());
         });
-      });
+      }).addClass('rtt-countdown-stop');
 
       this.iconButton(
         bar,
@@ -2306,6 +2309,10 @@ export class ActivitySidebarView extends ItemView {
   /** 倒计时的显示开关 / the countdown's display switch. */
   private renderCountdownToggles(root: HTMLElement): void {
     const settings = this.deps.settings();
+    new Setting(root).setName(t('countdownOvertimeToggle')).setDesc(t('countdownOvertimeDesc'))
+      .addToggle(toggle => toggle.setValue(settings.countdownOvertimeEnabled).onChange(value => {
+        void this.deps.saveSetting({ countdownOvertimeEnabled: value }).then(() => this.render());
+      }));
     new Setting(root)
       .setName(t('countdownShowSeconds'))
       .setDesc(t('countdownShowSecondsDesc'))
@@ -2358,6 +2365,12 @@ export class ActivitySidebarView extends ItemView {
       card.dataset.captionPhase = String(index);
       card.setCssProps({ '--caption-weight': String(Math.max(1, phase.seconds)), '--phase-color': this.countdownPhaseColor(index, this.countdownColorSeed(plan)) });
       card.createSpan({ cls: 'rtt-phase-number', text: String(index + 1) });
+      card.dataset.reorderIndex = String(index);
+      if(state.countdown.status==='idle'&&plan.mode==='interval')bindPhaseReorder(captions,card,card,index,'grid',(from,to)=>{
+        const phases=plan.phases.map(phase=>({name:phase.name??'',seconds:phase.seconds}));
+        const [value]=phases.splice(from,1);if(!value)return;phases.splice(to,0,value);
+        void this.deps.saveSetting({countdownPhases:phases}).then(()=>{this.render();this.contentEl.querySelector<HTMLElement>('[data-caption-phase="'+to+'"]')?.focus({preventScroll:true});}).catch((error:unknown)=>{new Notice(error instanceof Error?error.message:'无法保存顺序');});
+      });
       const body = card.createDiv({ cls: 'rtt-phase-caption-body' });
       body.createDiv({ cls: 'rtt-phase-name', text: phase.name || ('周期 ' + (index + 1)) });
       body.createDiv({ cls: 'rtt-phase-caption-time', text: formatDurationNonZero(phase.seconds) });
@@ -2365,6 +2378,18 @@ export class ActivitySidebarView extends ItemView {
       const live = card.createSpan({ cls: 'rtt-phase-caption-live rtt-stopwatch-state', attr: { role: 'img' } });
       live.createSpan({ cls: 'rtt-state-icon' });
     });
+    let lastCaptionLayout='';
+    const layoutCaptions=():void=>{
+      const cards=Array.from(captions.querySelectorAll<HTMLElement>('.rtt-phase-caption'));
+      const signature=captions.clientWidth+':'+cards.map(card=>card.classList.contains('is-done')||card.classList.contains('is-current')).join(',');
+      if(signature===lastCaptionLayout)return;lastCaptionLayout=signature;
+      const widths=phaseCaptionWidths(plan.phases.map(phase=>phase.seconds),captions.clientWidth,cards.map(card=>card.classList.contains('is-done')||card.classList.contains('is-current')));
+      cards.forEach((card,index)=>card.setCssProps({'--caption-size':(widths[index]??100)+'px'}));
+    };
+    this.layoutPhaseCaptions=layoutCaptions;
+    let captionWidth=-1;
+    this.phaseCaptionObserver=new ResizeObserver(()=>{if(captions.clientWidth!==captionWidth){captionWidth=captions.clientWidth;layoutCaptions();}});
+    this.phaseCaptionObserver.observe(captions);
     const flow = visual.createDiv({ cls: 'rtt-phase-flow' });
     flow.setAttribute('aria-label', t('countdownPlanTitle'));
     const spans = computePhaseColumnSpans(plan);
@@ -2373,17 +2398,6 @@ export class ActivitySidebarView extends ItemView {
       cell.setCssProps({ '--phase-weight': String(spans[index] ?? 1), '--phase-color': this.countdownPhaseColor(index, this.countdownColorSeed(plan)) });
       cell.dataset.phase = String(index);
       cell.dataset.reorderIndex = String(index);
-      if (state.countdown.status === 'idle' && plan.mode === 'interval') {
-        const handle = cell.createEl('button', { cls: 'clickable-icon' });
-        setIcon(handle, 'grip-horizontal');
-        bindPhaseReorder(flow, cell, handle, index, 'x', (from, to) => {
-          const intervals = plan.phases.map(phase => ({ name: phase.name ?? '', seconds: phase.seconds }));
-          const [value] = intervals.splice(from, 1);
-          if (value === undefined) return;
-          intervals.splice(to, 0, value);
-          void this.deps.saveSetting({ countdownPhases: intervals }).then(() => this.render());
-        });
-      }
       cell.createDiv({ cls: 'rtt-phase-bar', attr: { 'aria-hidden': 'true' } });
       // 所有阶段统一显示下方时长与完成行 / Every phase uses the same duration and completion rows.
       const meta = cell.createDiv({ cls: 'rtt-phase-meta' });
@@ -2396,22 +2410,32 @@ export class ActivitySidebarView extends ItemView {
     probe.createDiv({ cls: 'rtt-phase-probe-line' });
     setIcon(probe.createDiv({ cls: 'rtt-phase-probe-tip' }), 'triangle');
     this.paintPhaseFlow(plan, state);
+    layoutCaptions();
   }
 
   /** 原地更新阶段状态，不重建输入框 / Update phase states without rebuilding inputs. */
   private paintPhaseFlow(plan: CountdownPlan, state: TimerState): void {
     const cd = state.countdown;
     const position = locatePhase(plan, selectCountdownEffectiveSeconds(state, this.deps.clock.now()));
+    const overtime = selectCountdownOvertimeSeconds(state, this.deps.clock.now(), this.deps.settings().countdownOvertimeEnabled);
+    const isOvertime = overtime !== null;
     this.contentEl.querySelectorAll<HTMLElement>('.rtt-phase-cell').forEach(cell => {
       const index = Number(cell.dataset.phase);
       cell.toggleClass('is-done', cd.status !== 'idle' && (index < position.index || position.completed));
       cell.toggleClass('is-current', cd.status !== 'idle' && index === position.index);
+      cell.toggleClass('is-overtime', isOvertime && index === plan.phases.length - 1);
       const fraction = cd.status === 'idle' || index > position.index ? 0 : index < position.index ? 100 : 100 * position.phaseElapsed / Math.max(1, position.phaseSeconds);
       cell.setCssProps({ '--phase-progress': `${fraction}%` });
     });
     this.contentEl.querySelectorAll<HTMLElement>('[data-caption-phase]').forEach(card => {
       const done = cd.status !== 'idle' && (Number(card.dataset.captionPhase) < position.index || position.completed);
       card.toggleClass('is-done', done);
+      const overdue = isOvertime && Number(card.dataset.captionPhase) === plan.phases.length - 1;
+      card.toggleClass('is-overtime', overdue);
+      const check = card.querySelector<HTMLElement>('.rtt-phase-caption-check');
+      const wanted = overdue ? 'alarm-clock' : 'circle-check-big';
+      if (check && check.dataset.stateIcon !== wanted) { setIcon(check, wanted); check.dataset.stateIcon = wanted; check.setAttribute('aria-label', overdue ? t('countdownOvertime') : 'Completed'); }
+
       const current = !done && cd.status !== 'idle' && Number(card.dataset.captionPhase) === position.index;
       card.toggleClass('is-current', current);
       card.toggleClass('is-future', !done && !current);
@@ -2423,6 +2447,7 @@ export class ActivitySidebarView extends ItemView {
         live.setAttribute('aria-label', current ? (cd.status === 'paused' ? t('manualPaused') : t('manualRunning')) : '');
       }
     });
+    this.layoutPhaseCaptions?.();
     this.contentEl.querySelectorAll<HTMLElement>('.rtt-phase-flow').forEach(flow => {
       flow.toggleClass('is-active', cd.status !== 'idle');
       const progress = flow.querySelector<HTMLProgressElement>('.rtt-phase-accessible-progress');
@@ -2632,7 +2657,7 @@ export class ActivitySidebarView extends ItemView {
         `${segment.session.startTime.slice(11)} · ${formatDurationWithSeconds(segment.session.durationSeconds)}` +
         ` · ${labelOf(segment.session)}`,
       (block) => ({
-        what: labelOf(block.members[0]!.session),
+        what: labelOf(block.members[0].session),
         icon: 'hourglass',
         kind: 'manual',
       }),
@@ -2645,7 +2670,7 @@ export class ActivitySidebarView extends ItemView {
       ],
       (bar, hour) => {
         if (!this.hiddenHeatmap.has('pause')) {
-          for (const pause of rows[hour]!.pauseSegments) {
+          for (const pause of rows[hour].pauseSegments) {
             const block = bar.createDiv({ cls: 'rtt-hm-pause-block' });
             setTooltip(block, t('evPause'));
             selectRound(block, pause.session.id, hour);
@@ -3396,8 +3421,8 @@ export class ActivitySidebarView extends ItemView {
         .sort();
       if (times.length < 2) continue;
 
-      const from = times[0]!;
-      const to = times[times.length - 1]!;
+      const from = times[0];
+      const to = times[times.length - 1];
       const seconds = Math.max(
         0,
         Math.round(
@@ -3499,7 +3524,7 @@ export class ActivitySidebarView extends ItemView {
       (block) => ({
         // The note is what the user wrote about this stretch, so it is the most useful line
         // in the detail block; without it the block would only restate the chart.
-        what: block.members[0]!.session.note || t('noteLabel'),
+        what: block.members[0].session.note || t('noteLabel'),
         icon: 'timer',
         kind: 'manual',
       }),
@@ -3517,7 +3542,7 @@ export class ActivitySidebarView extends ItemView {
         // An overlay is not a segment and so falls outside filterRowsByClass; it consults the legend
         // itself.
         if (!this.hiddenHeatmap.has('pause')) {
-          for (const pause of rows[hour]!.pauseSegments) {
+          for (const pause of rows[hour].pauseSegments) {
             const block = bar.createDiv({ cls: 'rtt-hm-pause-block' });
             setTooltip(block, t('evPause'));
             selectRound(block, pause.session.id, hour);
@@ -3890,7 +3915,7 @@ export class ActivitySidebarView extends ItemView {
           formatDurationParts(session.durationSeconds),
           `${session.startTime.slice(11, 16)} – ${session.endTime.slice(11, 16)}`,
         ],
-        meta: marks > 0 ? [`${t('manualFlagsTitle')} ${marks}`] : [],
+        meta: marks > 0 ? [`${t('manualFlagsTitle')}\u00a0${marks}`] : [],
         onEdit: () => this.promptManualNote(session),
         editLabel: t('recordEditNote'),
         onDelete: () => {
@@ -3966,11 +3991,11 @@ export class ActivitySidebarView extends ItemView {
         setReadTime(
           this.liveNodes.fileToday,
           filePath
-            ? getTodaySeconds(
+            ? fileDaySeconds(
                 this.cachedEvents(),
-                file ?? null,
+                file,
                 filePath,
-                undefined,
+                this.deps.clock.today(),
                 countsUnfocusedAsReading(this.deps.settings()),
                 countsPluginViewsAsReading(this.deps.settings()),
               )
@@ -4014,9 +4039,9 @@ export class ActivitySidebarView extends ItemView {
         || this.liveNodes.todayPaused
         || this.liveNodes.todayRead
       ) {
-        const account = dayAccount(this.accountInput(this.deps.clock.today()));
-
-        const week = weekAccount(this.accountInput(this.deps.clock.today()));
+        const input = this.accountInput(this.deps.clock.today());
+        const account = dayAccount(input);
+        const week = weekAccount(input);
         if (this.liveNodes.todayTotal) setReadTime(this.liveNodes.todayTotal, account.total, mode);
         if (this.liveNodes.weekRead) setReadTime(this.liveNodes.weekRead, week.reading, mode);
         if (this.liveNodes.weekTotal) setReadTime(this.liveNodes.weekTotal, week.total, mode);
@@ -4116,8 +4141,10 @@ export class ActivitySidebarView extends ItemView {
    */
   /** 倒计时读数：秒开关只影响显示，记录仍是毫秒 / display only; records keep milliseconds. */
   private paintCountdownTime(el: HTMLElement, seconds: number): void {
-    if (this.deps.settings().countdownShowSeconds !== false) setClockTime(el, seconds);
+    const negative = seconds < 0 || Object.is(seconds, -0);
+    if (negative || this.deps.settings().countdownShowSeconds !== false) setClockTime(el, Math.abs(seconds));
     else setReadTime(el, seconds, 'compact');
+    if (negative) { const sign = el.createSpan({ cls: 'rtt-dur-num', text: '−' }); el.prepend(sign); el.setAttribute('aria-label', '−' + formatDurationNonZero(Math.abs(seconds))); }
   }
 
   private updateCountdownLive(state: TimerState, nowMs: number): void {
@@ -4140,7 +4167,19 @@ export class ActivitySidebarView extends ItemView {
       ? null
       : locatePhase(plan, selectCountdownEffectiveSeconds(state, nowMs));
 
-    const remaining = position ? position.remaining : total;
+    const overtime = selectCountdownOvertimeSeconds(state, nowMs, this.deps.settings().countdownOvertimeEnabled);
+    const overdue = overtime !== null;
+    const remaining = overdue ? -overtime : position ? position.remaining : total;
+    this.liveNodes.countdownRing?.parentElement?.toggleClass('is-overtime', overdue);
+    this.contentEl.querySelectorAll<HTMLElement>('.rtt-countdown-stop').forEach(button => button.toggleClass('is-overtime', overdue));
+    if (this.liveNodes.countdownState) {
+      this.liveNodes.countdownState.toggleClass('is-overtime', overdue);
+      if (overdue) {
+        this.paintStateIcon(this.liveNodes.countdownState, 'idle');
+        const icon = this.liveNodes.countdownState.querySelector<HTMLElement>('.rtt-state-icon');
+        if (icon && icon.dataset.rttIcon !== 'alarm-clock') { setIcon(icon, 'alarm-clock'); icon.dataset.rttIcon = 'alarm-clock'; }
+      }
+    }
     const phaseIndex = position ? position.index : 0;
 
     if (this.liveNodes.countdown) this.paintCountdownTime(this.liveNodes.countdown, remaining);
@@ -4160,6 +4199,9 @@ export class ActivitySidebarView extends ItemView {
       if (idle) {
         this.liveNodes.countdownPhase.setText(t('countdownIdle'));
         this.liveNodes.countdownProgress?.setText('');
+      } else if (overdue) {
+        this.liveNodes.countdownPhase.setText(t('countdownOvertime'));
+        this.liveNodes.countdownProgress?.setText(countdown.status === 'paused' ? t('manualPaused') : progress);
       } else if (countdown.status === 'paused') {
         //  暂停时第一行说明状态，第二行仍报进度 —— 否则"停在哪一段"就丢了
         //  While paused line 1 states the state and line 2 keeps the progress, so "which phase" is

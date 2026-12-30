@@ -16,13 +16,13 @@ import { ManualTimerService } from '../src/services/ManualTimerService';
 import { TimerService } from '../src/services/TimerService';
 import { CapturingLogger, FakeClock, testDeps } from './helpers/fake-clock';
 import { MemoryHistory } from './helpers/memory-history';
-import { readLastSeen } from '../src/data/liveTimerSnapshot';
+import { readLastSeen, writeLastSeen, type SnapshotStorage } from '../src/data/liveTimerSnapshot';
 
 const FILE = 'Notes/alpha.md';
 const OTHER = 'Notes/beta.md';
 
 /** Assemble a full service stack. */
-function setup(overrides: Partial<PluginSettings> = {}) {
+function setup(overrides: Partial<PluginSettings> = {}, snapshots?: SnapshotStorage) {
   const clock = new FakeClock('2026-09-15T10:00:00');
   const logger = new CapturingLogger();
   const { deps } = testDeps(clock, logger);
@@ -38,6 +38,7 @@ function setup(overrides: Partial<PluginSettings> = {}) {
   let ownViewFocus = false;
 
   const service = new TimerService({
+    snapshots,
     store,
     history,
     clock,
@@ -191,27 +192,20 @@ describe('TimerService — 会话落盘 / flushing sessions', () => {
 
 describe('parallel session boundaries / 并行会话边界', () => {
   it('saving or discarding one target preserves the surviving recovery heartbeat', async () => {
-    const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'window');
     const raw = new Map<string, string>();
     const storage = {
       getItem: (key: string) => raw.get(key) ?? null,
       setItem: (key: string, value: string) => { raw.set(key, value); },
       removeItem: (key: string) => { raw.delete(key); },
     };
-    Object.defineProperty(globalThis, 'window', { configurable: true, value: { localStorage: storage } });
-    try {
-      const ctx = setup({ parallelTracking: true, autoStartMode: 'always', minReadSeconds: 0 });
-      await ctx.open(FILE);
-      await ctx.open(OTHER);
-      await ctx.advance(6);
-      await ctx.service.savePath(FILE);
-      expect(readLastSeen(storage)?.files?.map(file => file.filePath)).toEqual([OTHER]);
-      await ctx.service.discardPath(OTHER);
-      expect(readLastSeen(storage)).toBeNull();
-    } finally {
-      if (descriptor) Object.defineProperty(globalThis, 'window', descriptor);
-      else Reflect.deleteProperty(globalThis, 'window');
-    }
+    const ctx = setup({ parallelTracking: true, autoStartMode: 'always', minReadSeconds: 0 }, storage);
+    await ctx.open(FILE);
+    await ctx.open(OTHER);
+    await ctx.advance(6);
+    await ctx.service.savePath(FILE);
+    expect(readLastSeen(storage)?.files?.map(file => file.filePath)).toEqual([OTHER]);
+    await ctx.service.discardPath(OTHER);
+    expect(readLastSeen(storage)).toBeNull();
   });
 
   it('workspace sync preserves a user pause', async () => {
@@ -582,6 +576,25 @@ describe('TimerService — 标签关闭 / closing tabs', () => {
 });
 
 describe('TimerService — 启动恢复与空闲 / recovery and idle', () => {
+  it('恢复事件落盘失败时保留心跳 / keep heartbeat when recovery cannot commit', async () => {
+    const raw = new Map<string, string>();
+    const storage: SnapshotStorage = {
+      getItem: key => raw.get(key) ?? null,
+      setItem: (key, value) => { raw.set(key, value); },
+      removeItem: key => { raw.delete(key); },
+    };
+    const ctx = setup({}, storage);
+    const heartbeat = { filePath: FILE, at: '2026-09-14 08:05:00' };
+    writeLastSeen(heartbeat, storage);
+    ctx.history.appendEvents([{ time: '2026-09-14 08:00:00', type: 'start', file: FILE }]);
+    ctx.history.flushNow = async () => {
+      if (++ctx.history.flushCount === 2) throw new Error('disk full');
+    };
+    await ctx.service.recoverUnfinishedSessions();
+    expect(ctx.events()[ctx.events().length - 1]?.time).toBe(heartbeat.at);
+    expect(readLastSeen(storage)).toEqual(heartbeat);
+  });
+
   it('上次遗留的未闭合会话被补一条 auto-save', async () => {
     const ctx = setup();
     ctx.history.appendEvents([

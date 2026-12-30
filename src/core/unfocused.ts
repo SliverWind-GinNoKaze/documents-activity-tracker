@@ -19,12 +19,12 @@ export function listUnfocusedIntervals(events: readonly TimelineEvent[]): Unfocu
   const discarded = new Set<string>();
   for (let index = events.length - 1; index >= 0; index--) {
     const event = events[index];
-    if (event.type === 'switch') { nextByFile.set(event.from, event); continue; }
-    const next = nextByFile.get(event.file);
-    nextByFile.set(event.file, event);
-    if (event.type === 'discard') { discarded.add(event.file); continue; }
-    if (event.type === 'start' || event.type === 'save' || event.type === 'auto-save') discarded.delete(event.file);
-    if (discarded.has(event.file)) continue;
+    if (event.type === 'switch') { nextByFile.set(JSON.stringify([event.syncDevice,event.from]), event); continue; }
+    const next = nextByFile.get(JSON.stringify([event.syncDevice,event.file]));
+    nextByFile.set(JSON.stringify([event.syncDevice,event.file]), event);
+    if (event.type === 'discard') { discarded.add(JSON.stringify([event.syncDevice,event.file])); continue; }
+    if (event.type === 'start' || event.type === 'save' || event.type === 'auto-save') discarded.delete(JSON.stringify([event.syncDevice,event.file]));
+    if (discarded.has(JSON.stringify([event.syncDevice,event.file]))) continue;
     if (event.type !== 'blur' && !event.unfocusedDisposition && event.state !== 'inactive') continue;
     //  最小化/隐藏段不是「离开」：它已经明确不记录，不出现在可改判的离开列表里。
     //  A hidden/minimized stretch is not "away": it is explicitly not recorded and does not appear
@@ -64,23 +64,23 @@ export function listIdleIntervals(events: readonly TimelineEvent[]): IdleInterva
   const discarded = new Set<string>();
 
   for (let index = events.length - 1; index >= 0; index--) {
-    const event = events[index]!;
+    const event = events[index];
     if (event.type === 'switch') {
-      nextByFile.set(event.from, event);
+      nextByFile.set(JSON.stringify([event.syncDevice,event.from]), event);
       continue;
     }
 
-    const next = nextByFile.get(event.file);
-    nextByFile.set(event.file, event);
+    const next = nextByFile.get(JSON.stringify([event.syncDevice,event.file]));
+    nextByFile.set(JSON.stringify([event.syncDevice,event.file]), event);
 
     if (event.type === 'discard') {
-      discarded.add(event.file);
+      discarded.add(JSON.stringify([event.syncDevice,event.file]));
       continue;
     }
     if (event.type === 'start' || event.type === 'save' || event.type === 'auto-save') {
-      discarded.delete(event.file);
+      discarded.delete(JSON.stringify([event.syncDevice,event.file]));
     }
-    if (discarded.has(event.file)) continue;
+    if (discarded.has(JSON.stringify([event.syncDevice,event.file]))) continue;
     if (event.type !== 'idle') continue;
 
     const fromMs = parseSessionStartTime(event.time)?.getTime();

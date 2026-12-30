@@ -322,6 +322,9 @@ export const I18N = {
     countdownRecent: '最近记录',
     countdownCompleted: '已完成',
     countdownStoppedEarly: '提前结束',
+    countdownOvertime: '超时',
+    countdownOvertimeToggle: '超时后继续计时',
+    countdownOvertimeDesc: '到点后显示负时间，直到手动结束；暂停不计入超时。',
     countdownFinishedNotice: '倒计时已完成并保存：{time}',
     countdownPhaseProgress: '第 {n} / {total} 段',
     settingCountdown: '倒计时',
@@ -413,7 +416,7 @@ export const I18N = {
     statusBarNone: '未选择任何指标',
     settingStatusBarIcons: '状态栏只显示图标',
     settingStatusBarIconsDesc:
-      '桌面端开启后，状态栏只显示图标：阅读计时、手动计时的类型图标各带一个状态图标，中间用竖线分隔。移动端始终只显示一个图标，点击展开已勾选的项目。',
+      '桌面端默认显示阅读和手动计时的图标及状态。关闭后，每项图标旁显示数值。移动端点击图标展开明细。',
     statusBarMenuTitle: '已显示的项目',
     statusBarJump: '跳到对应面板',
     splitReading: '分屏阅读',
@@ -752,6 +755,9 @@ export const I18N = {
     countdownRecent: 'Recent runs',
     countdownCompleted: 'Completed',
     countdownStoppedEarly: 'Stopped early',
+    countdownOvertime: 'Overtime',
+    countdownOvertimeToggle: 'Continue after countdown ends',
+    countdownOvertimeDesc: 'Show negative time until stopped manually; paused time is excluded.',
     countdownFinishedNotice: 'Countdown finished and saved: {time}',
     countdownPhaseProgress: 'Phase {n} of {total}',
     settingCountdown: 'Countdown',
@@ -842,7 +848,7 @@ export const I18N = {
     statusBarNone: 'No metrics selected',
     settingStatusBarIcons: 'Show icons only',
     settingStatusBarIconsDesc:
-      'On desktop the status bar then shows icons alone: a type icon each for reading and manual timing, each with a state icon, separated by a bar. On mobile it always shows a single icon that opens the checked items.',
+      'Desktop shows reading and timer icons with their states by default. Turn this off to show each metric’s icon and value. On mobile, tap the icon for details.',
     statusBarMenuTitle: 'Shown items',
     statusBarJump: 'Jump to its panel',
     splitReading: 'Split reading',
@@ -1005,5 +1011,5 @@ export function t(key: TranslationKey, lang: Lang = getLang()): string {
   const table = I18N[lang] ?? I18N.en;
   const value = table[key] as string | undefined;
   if (value != null) return value;
-  return (I18N.en[key] as string | undefined) ?? key;
+  return (I18N.en[key]) ?? key;
 }

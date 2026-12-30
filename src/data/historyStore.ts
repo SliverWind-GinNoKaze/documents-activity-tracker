@@ -80,5 +80,5 @@ export interface HistoryStore {
    * `force` bypasses the flush gate: quitting, the manual save and creating a new database must
    * reach the vault file.
    */
-  flushNow(options?: { force?: boolean; trigger?: 'session-end' | 'interval' | 'quit'; throwOnError?: boolean }): Promise<void>;
+  flushNow(options?: { force?: boolean; trigger?: 'session-end' | 'interval' | 'quit'; throwOnError?: boolean; coalesce?: boolean }): Promise<void>;
 }

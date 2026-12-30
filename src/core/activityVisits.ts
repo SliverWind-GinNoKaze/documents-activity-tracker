@@ -1,9 +1,10 @@
 import { parseSessionStartTime } from './time';
 import type { TimelineEvent } from './types';
-import { applyVisitEdits, visitSourceFingerprint } from './recordEditing';
+import { applyVisitEdits, visitSourceFingerprint, filterEventHistory } from './recordEditing';
 
 /** One visit to a target: from becoming active to handing over. */
 export interface TargetVisit {
+  sourceDevice?: string;
   target: string;
   title?: string;
   from: string;
@@ -39,7 +40,9 @@ function timeMs(value: string): number {
  * time *means*, so they are accumulated into the visit that contains them rather than becoming
  * nodes of their own.
  */
-export function buildVisits(events: readonly TimelineEvent[], from: string, to: string, includeIgnored = false): TargetVisit[] {
+export function buildVisits(events: readonly TimelineEvent[], from: string, to: string, includeIgnored = false, includeFingerprints = true): TargetVisit[] {
+  const devices = new Set(events.map(event => event.syncDevice));
+  if (devices.size > 1) return [...devices].flatMap(device => buildVisits(filterEventHistory(events, event => event.syncDevice === device, edit => edit.visit.sourceDevice === device), from, to, includeIgnored, includeFingerprints)).sort((a,b) => a.from.localeCompare(b.from));
   const visits: TargetVisit[] = [];
   // A holder rather than a captured `let`: TypeScript narrows a mutable capture to `never`
   // once a helper assigns null to it, and every read afterwards fails to type-check.
@@ -82,6 +85,7 @@ export function buildVisits(events: readonly TimelineEvent[], from: string, to: 
     if (holder.visit) { holder.visit.to = at < to ? at : to; holder.visit.originalTo = at; }
     const visit: TargetVisit = {
       target,
+      sourceDevice: events[0]?.syncDevice,
       title,
       from: at < from ? from : at,
       to: at,
@@ -173,7 +177,7 @@ export function buildVisits(events: readonly TimelineEvent[], from: string, to: 
 
   // A visit that banked nothing is a leftover boundary, not a reading stretch.
   const withTime = visits.filter((visit) => visit.activeSeconds + visit.unfocusedSeconds + visit.pausedSeconds + (visit.idleSeconds ?? 0) + (includeIgnored ? visit.ignoredSeconds ?? 0 : 0) > 0).map(visit => ({ ...visit,
-    sourceFingerprint: visitSourceFingerprint(events, visit.target, visit.originalFrom ?? visit.from, visit.originalTo ?? visit.to) }));
+    sourceFingerprint: includeFingerprints ? visitSourceFingerprint(events, visit.target, visit.originalFrom ?? visit.from, visit.originalTo ?? visit.to, visit.sourceDevice) : undefined }));
   return applyVisitEdits(withTime, events, from, to, includeIgnored);
 }
 

@@ -8,8 +8,8 @@ import { renderTimelineList, type TimelineNode, type TimelineDisclosureState } f
 export function visitNodes(visits: readonly TargetVisit[], group = true, state?: TimelineDisclosureState, editVisit?: (visit: TargetVisit) => void): TimelineNode[] {
   const groups = group ? groupRapidVisits(visits) : visits.map(visit => [visit]);
   return groups.map(items => {
-    const first = items[0]!;
-    const last = items[items.length - 1]!;
+    const first = items[0];
+    const last = items[items.length - 1];
     const timeRange = first.from.slice(11, 19) + ' – ' + last.to.slice(11, 19);
     if (items.length > 1) return {
       icon: 'arrow-right-left', kind: 'switch', timeRange, key: 'rapid:' + first.from + ':' + first.target,

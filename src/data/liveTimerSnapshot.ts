@@ -22,6 +22,9 @@
 
 import type { CountdownPlan, ManualFlag, ManualPause } from '../core/types';
 
+import type { SnapshotStorage } from './snapshot';
+export type { SnapshotStorage } from './snapshot';
+
 /** 存储键 / the storage key. */
 export const LIVE_SNAPSHOT_KEY = 'rtt_live_timer_snapshot';
 
@@ -30,6 +33,7 @@ export const LIVE_SNAPSHOT_VERSION = 1;
 
 /** 一条计时在快照里的样子 / one timer in the snapshot. */
 export interface LiveTimerEntry {
+  sessionId?: string;
   /** 开始时刻（本地全时间串）/ when the run began */
   startedAt: string;
   /** 快照那一刻的净已计时（毫秒，暂停已扣除）/ net elapsed at snapshot time, pauses excluded */
@@ -58,26 +62,6 @@ export interface LiveSnapshot {
   countdown?: LiveCountdownEntry;
 }
 
-/** 存储接口，测试可注入 / the storage interface, injectable for tests. */
-export interface SnapshotStorage {
-  getItem(key: string): string | null;
-  setItem(key: string, value: string): void;
-  removeItem(key: string): void;
-}
-
-function defaultStorage(): SnapshotStorage | null {
-  try {
-    return typeof window !== 'undefined' ? window.localStorage : null;
-  } catch (error) {
-
-    //  隐私模式或策略禁用：快照没了是小事，抛异常把整个插件带崩才是大事
-    //  Private mode or a policy block: losing the snapshot is minor, throwing and taking the
-    //  plugin down is not.
-    console.warn('[RTT][snapshot] localStorage 不可用 / unavailable:', error);
-    return null;
-  }
-}
-
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
@@ -102,6 +86,7 @@ function toEntry(value: unknown): LiveTimerEntry | null {
   if (typeof value.startedAt !== 'string') return null;
   if (typeof value.elapsedMs !== 'number' || !Number.isFinite(value.elapsedMs)) return null;
   return {
+    ...(typeof value.sessionId === 'string' && value.sessionId ? { sessionId: value.sessionId } : {}),
     startedAt: value.startedAt,
     elapsedMs: Math.max(0, value.elapsedMs),
     pausedMs: typeof value.pausedMs === 'number' ? Math.max(0, value.pausedMs) : 0,
@@ -126,7 +111,7 @@ function toPlan(value: unknown): CountdownPlan | null {
 
 /** 读快照；没有、读不懂、版本不对都返回 null / read it; absent, corrupt or wrong version = null. */
 export function readLiveSnapshot(storage?: SnapshotStorage | null): LiveSnapshot | null {
-  const store = storage ?? defaultStorage();
+  const store = storage;
   if (!store) return null;
 
   try {
@@ -162,7 +147,7 @@ export function writeLiveSnapshot(
   snapshot: LiveSnapshot | null,
   storage?: SnapshotStorage | null,
 ): void {
-  const store = storage ?? defaultStorage();
+  const store = storage;
   if (!store) return;
 
   try {
@@ -204,7 +189,7 @@ export interface LastSeen {
 
 /** 读心跳；坏数据当作没有 / read it; anything unreadable counts as absent. */
 export function readLastSeen(storage?: SnapshotStorage | null): LastSeen | null {
-  const store = storage ?? defaultStorage();
+  const store = storage;
   if (!store) return null;
   try {
     const raw = store.getItem(LAST_SEEN_KEY);
@@ -225,7 +210,7 @@ export function readLastSeen(storage?: SnapshotStorage | null): LastSeen | null 
 
 /** 写心跳 / write it. */
 export function writeLastSeen(entry: LastSeen | null, storage?: SnapshotStorage | null): void {
-  const store = storage ?? defaultStorage();
+  const store = storage;
   if (!store) return;
   try {
     if (!entry) {

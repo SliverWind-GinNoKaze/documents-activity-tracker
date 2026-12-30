@@ -117,7 +117,7 @@ export function buildManualDayRows(
       const startMinute = cursor - hour * 60;
       const durationMinutes = sliceEnd - cursor;
 
-      rows[hour]!.segments.push({
+      rows[hour].segments.push({
         session,
         startMinute,
 
@@ -129,7 +129,7 @@ export function buildManualDayRows(
         //  starting at :30 is not clipping.
         clipped: durationMinutes < endMin - startMin - 1e-9,
       });
-      rows[hour]!.totalMinutes += durationMinutes;
+      rows[hour].totalMinutes += durationMinutes;
 
       isFirstSlice = false;
       cursor = sliceEnd;
@@ -149,7 +149,7 @@ export function buildManualDayRows(
         const hour = Math.min(23, Math.floor(pauseCursor / 60));
         const sliceEnd = Math.min(pauseLimit, (hour + 1) * 60);
         const duration = sliceEnd - pauseCursor;
-        rows[hour]!.pauseSegments.push({
+        rows[hour].pauseSegments.push({
           session,
           startMinute: pauseCursor - hour * 60,
           durationMinutes: Math.max(1 / 60, duration),

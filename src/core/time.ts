@@ -43,9 +43,33 @@ export function getWeekStartStr(): string {
  *
  * null when unparseable
  */
+function parseTwoDigits(s: string, offset: number): number {
+  const a = s.charCodeAt(offset) - 48;
+  const b = s.charCodeAt(offset + 1) - 48;
+  return a >= 0 && a <= 9 && b >= 0 && b <= 9 ? a * 10 + b : -1;
+}
+
 export function parseSessionStartTime(str: string | null | undefined): Date | null {
   if (!str) return null;
   const s = String(str);
+
+  // 高频标准格式直解析，跳过正则和匹配数组分配 / Fast path for standard "YYYY-MM-DD HH:mm[:ss]" without regex allocation.
+  const len = s.length;
+  if ((len === 19 || len === 16)
+    && s.charCodeAt(4) === 45 && s.charCodeAt(7) === 45
+    && s.charCodeAt(10) === 32 && s.charCodeAt(13) === 58
+    && (len === 16 || s.charCodeAt(16) === 58)) {
+    const y1 = parseTwoDigits(s, 0);
+    const y2 = parseTwoDigits(s, 2);
+    const mo = parseTwoDigits(s, 5);
+    const dy = parseTwoDigits(s, 8);
+    const hr = parseTwoDigits(s, 11);
+    const mn = parseTwoDigits(s, 14);
+    const sc = len === 19 ? parseTwoDigits(s, 17) : 0;
+    if (y1 >= 0 && y2 >= 0 && mo >= 0 && dy >= 0 && hr >= 0 && mn >= 0 && sc >= 0) {
+      return new Date(y1 * 100 + y2, mo - 1, dy, hr, mn, sc);
+    }
+  }
 
   //  Try the standard ISO form first (contains T/Z separators)
   if (/[TZ]/.test(s)) {
@@ -56,7 +80,7 @@ export function parseSessionStartTime(str: string | null | undefined): Date | nu
   //  Manual parse; the seconds group is optional, keeping end-time precision
   const m = s.match(/^(\d{4})-(\d{2})-(\d{2})\s(\d{2}):(\d{2})(?::(\d{2}))?/);
   if (m) {
-    return new Date(+m[1]!, +m[2]! - 1, +m[3]!, +m[4]!, +m[5]!, +(m[6] ?? 0));
+    return new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] ?? 0));
   }
 
   const d = new Date(s);

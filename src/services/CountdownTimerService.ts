@@ -45,9 +45,12 @@ export interface CountdownTimerServiceDeps {
   log: Logger;
   /** injected so tests can assert what is stored */
   newId: () => string;
+  continueAfterEnd?: () => boolean;
 }
 
 export class CountdownTimerService {
+  private stopping: Promise<CountdownSession | null> | null = null;
+
   constructor(private readonly deps: CountdownTimerServiceDeps) {}
 
   /**
@@ -59,13 +62,13 @@ export class CountdownTimerService {
    * whether a run actually started
    */
   start(plan: CountdownPlan): boolean {
-    const before = this.deps.store.getState().countdown.status;
-    this.deps.store.dispatch({ type: ActionTypes.COUNTDOWN_START, payload: { plan } });
+    if (this.deps.store.getState().countdown.status !== MANUAL_STATUS.IDLE || plan.phases.length === 0) return false;
+    this.deps.store.dispatch({ type: ActionTypes.COUNTDOWN_START, payload: { plan, sessionId: this.deps.newId() } });
     const after = this.deps.store.getState().countdown.status;
 
     //  被 reducer 拒绝（已在运行、或方案是空的）时状态不变，这里据实回报
     //  The reducer refuses a second run or an empty plan; report what actually happened
-    return before === MANUAL_STATUS.IDLE && after !== MANUAL_STATUS.IDLE;
+    return after !== MANUAL_STATUS.IDLE;
   }
 
   pause(): void {
@@ -73,6 +76,7 @@ export class CountdownTimerService {
   }
 
   resume(): void {
+    if (this.stopping) return;
     this.deps.store.dispatch({ type: ActionTypes.COUNTDOWN_RESUME });
   }
 
@@ -221,7 +225,11 @@ export class CountdownTimerService {
    *
    * the stored session, or null if idle
    */
-  async stop(note: string): Promise<CountdownSession | null> {
+  stop(note: string): Promise<CountdownSession | null> {
+    return this.stopping ??= this.saveStoppedSession(note).finally(() => { this.stopping = null; });
+  }
+
+  private async saveStoppedSession(note: string): Promise<CountdownSession | null> {
     try {
       const state = this.deps.store.getState();
       const countdown = state.countdown;
@@ -235,7 +243,9 @@ export class CountdownTimerService {
       const position = locatePhase(plan, durationMs / 1000 + (countdown.skippedSeconds ?? 0));
       const plannedSeconds = planTotalSeconds(plan);
       // 跳段缩短实际等待，备注框停留不能再次计入已完成的方案。 / Skips shorten the real run; note-entry time is excluded.
-      const actualMs = Math.min(durationMs, Math.max(0, plannedSeconds - countdown.skippedSeconds) * 1000);
+      const actualMs = this.deps.continueAfterEnd?.() === true
+        ? durationMs
+        : Math.min(durationMs, Math.max(0, plannedSeconds - countdown.skippedSeconds) * 1000);
       const pauses = [
         ...countdown.pauses,
         ...(countdown.pauseStartFull.length > 0
@@ -263,7 +273,7 @@ export class CountdownTimerService {
       const endTime = formatLocalFull(new Date(endMs));
 
       const session: CountdownSession = {
-        id: this.deps.newId(),
+        id: countdown.sessionId ?? this.deps.newId(),
         mode: plan.mode,
         startTime: countdown.startedAt || endTime,
         endTime,
@@ -280,9 +290,11 @@ export class CountdownTimerService {
         phases: [...plan.phases],
       };
 
+      // 本机日志提交前保留可恢复的计时状态 / Keep recovery state until the local journal commits.
+      this.pause();
       this.deps.history.appendCountdownSession(session);
-      this.deps.store.dispatch({ type: ActionTypes.COUNTDOWN_STOP });
       await this.deps.history.flushNow();
+      this.deps.store.dispatch({ type: ActionTypes.COUNTDOWN_STOP });
 
       this.deps.log.info(
         `[RTT][countdown] 已保存倒计时 / countdown saved: ${session.durationSeconds}s / ${session.plannedSeconds}s`,

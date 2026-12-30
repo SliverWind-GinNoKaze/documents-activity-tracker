@@ -23,9 +23,9 @@ export function calculateSessionDuration(sessionObj: SessionStateMap | null): nu
   let activeSeconds = 0;
 
   for (let i = 0; i < timestamps.length - 1; i++) {
-    const currentState = sessionObj[timestamps[i]!];
-    const currentTime = new Date(timestamps[i]!);
-    const nextTime = new Date(timestamps[i + 1]!);
+    const currentState = sessionObj[timestamps[i]];
+    const currentTime = new Date(timestamps[i]);
+    const nextTime = new Date(timestamps[i + 1]);
     const duration = (nextTime.getTime() - currentTime.getTime()) / 1000;
 
     if (currentState === 'tracking') {

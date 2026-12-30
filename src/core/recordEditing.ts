@@ -17,6 +17,7 @@ interface SessionEditFields {
 export type SessionEditDraft = SessionEditFields & ({ kind: 'manual' } | { kind: 'countdown' });
 
 interface VisitEditFields {
+  sourceDevice?: string;
   target: string;
   spanId: string;
   baseRevision: number;
@@ -60,8 +61,8 @@ export function eventHistory(events: readonly TimelineEvent[], edits: readonly R
   return Object.defineProperty([...events], 'recordEdits', { value: latestRecordEdits(edits).filter((edit): edit is VisitRecordEdit => edit.kind === 'document' || edit.kind === 'view'), enumerable: false });
 }
 
-export function visitSpanId(target: string, from: string, to: string): string {
-  return JSON.stringify([target, from, to]);
+export function visitSpanId(target: string, from: string, to: string, sourceDevice?: string): string {
+  return JSON.stringify(sourceDevice ? [target, from, to, sourceDevice] : [target, from, to]);
 }
 
 export function draftForSession(kind: 'manual' | 'countdown', session: ManualSession, revision: number): SessionEditDraft {
@@ -75,7 +76,7 @@ export function draftForVisit(visit: TargetVisit, revision: number): VisitEditDr
   const originalFrom = visit.originalFrom ?? visit.from;
   const originalTo = visit.originalTo ?? visit.to;
   return { kind: isPluginViewKey(visit.target) ? 'view' : 'document', target: visit.target,
-    spanId: visitSpanId(visit.target, originalFrom, originalTo), baseRevision: revision,
+    sourceDevice: visit.sourceDevice, spanId: visitSpanId(visit.target, originalFrom, originalTo, visit.sourceDevice), baseRevision: revision,
     originalFrom, originalTo, startTime: visit.editStartTime ?? originalFrom, endTime: visit.editEndTime ?? originalTo,
     baseEditVersion: visit.editVersion ?? 0, sourceFingerprint: visit.sourceFingerprint ?? visitFingerprint(visit),
     disposition: visit.disposition ?? 'preserve',
@@ -97,7 +98,7 @@ export function visitFingerprint(visit: TargetVisit): string {
 
 const visitSourceIndexes = new WeakMap<readonly TimelineEvent[], Map<string, TimelineEvent[]>>();
 
-export function visitSourceFingerprint(events: readonly TimelineEvent[], target: string, from: string, to: string): string {
+export function visitSourceFingerprint(events: readonly TimelineEvent[], target: string, from: string, to: string, sourceDevice?: string): string {
   let index = visitSourceIndexes.get(events);
   if (!index) {
     index = new Map();
@@ -111,7 +112,7 @@ export function visitSourceFingerprint(events: readonly TimelineEvent[], target:
     }
     visitSourceIndexes.set(events, index);
   }
-  return JSON.stringify([target, from, to, (index.get(target) ?? []).filter(event => event.time >= from && event.time <= to)]);
+  return JSON.stringify([target, from, to, (index.get(target) ?? []).filter(event => event.syncDevice === sourceDevice && event.time >= from && event.time <= to)]);
 }
 
 export function recordKeyOf(draft: RecordEditDraft): string {
@@ -179,7 +180,7 @@ export function editedSession(draft: SessionEditDraft, original: ManualSession):
 
 export function validateVisitDraft(draft: VisitEditDraft): void {
   if (timestampMs(draft.endTime) <= timestampMs(draft.startTime) || timestampMs(draft.originalTo) <= timestampMs(draft.originalFrom)) throw new Error('结束时间必须晚于开始时间。');
-  if (!draft.target || draft.spanId !== visitSpanId(draft.target, draft.originalFrom, draft.originalTo)) throw new Error('原始记录标识不匹配，请重新打开记录。');
+  if (!draft.target || draft.spanId !== visitSpanId(draft.target, draft.originalFrom, draft.originalTo, draft.sourceDevice)) throw new Error('原始记录标识不匹配，请重新打开记录。');
   if ((draft.kind === 'view') !== isPluginViewKey(draft.target)) throw new Error('记录来源类型不匹配。');
   if (!['preserve', 'reading', 'paused', 'ignored'].includes(draft.disposition)) throw new Error('时段归类无效。');
   if (draft.disposition === 'preserve' && (timestampMs(draft.startTime) !== timestampMs(draft.originalFrom) || timestampMs(draft.endTime) !== timestampMs(draft.originalTo))) throw new Error('修改起止时间后，请选择计入阅读、暂停或不计时。');
@@ -227,7 +228,7 @@ export function parseRecordEdit(payload: string): RecordEdit {
       && typeof visit.originalFrom === 'string' && typeof visit.originalTo === 'string' && typeof visit.startTime === 'string' && typeof visit.endTime === 'string'
       && typeof visit.note === 'string' && (visit.disposition === 'preserve' || visit.disposition === 'reading' || visit.disposition === 'paused' || visit.disposition === 'ignored')
       && (visit.activityTitle === undefined || typeof visit.activityTitle === 'string')) {
-      const draft: VisitEditDraft = { kind: value.kind, target: visit.target, spanId: visit.spanId, baseRevision: visit.baseRevision,
+      const draft: VisitEditDraft = { sourceDevice: typeof visit.sourceDevice === 'string' ? visit.sourceDevice : undefined, kind: value.kind, target: visit.target, spanId: visit.spanId, baseRevision: visit.baseRevision,
         baseEditVersion: typeof visit.baseEditVersion === 'number' ? visit.baseEditVersion : undefined,
         sourceFingerprint: typeof visit.sourceFingerprint === 'string' ? visit.sourceFingerprint : undefined,
         originalFrom: visit.originalFrom, originalTo: visit.originalTo, startTime: visit.startTime, endTime: visit.endTime,
@@ -250,7 +251,7 @@ export function applyVisitEdits(visits: readonly TargetVisit[], events: readonly
     const draft = edit.visit;
     if (draft.disposition === 'preserve') continue;
     result = result.flatMap(visit => {
-      if (visit.target !== draft.target || visit.to <= draft.originalFrom || visit.from >= draft.originalTo) return [visit];
+      if (visit.sourceDevice !== draft.sourceDevice || visit.target !== draft.target || visit.to <= draft.originalFrom || visit.from >= draft.originalTo) return [visit];
       const parts = [{ from: visit.from, to: visit.to < draft.originalFrom ? visit.to : draft.originalFrom },
         { from: visit.from > draft.originalTo ? visit.from : draft.originalTo, to: visit.to }].filter(part => part.to > part.from);
       const extent = timestampMs(visit.to) - timestampMs(visit.from);
@@ -264,7 +265,7 @@ export function applyVisitEdits(visits: readonly TargetVisit[], events: readonly
   for (const edit of editsOf(events)) {
     const draft = edit.visit;
     if (draft.disposition === 'preserve') {
-      result = result.map(visit => visit.target === draft.target && (visit.originalFrom ?? visit.from) === draft.originalFrom && (visit.originalTo ?? visit.to) === draft.originalTo
+      result = result.map(visit => visit.sourceDevice === draft.sourceDevice && visit.target === draft.target && (visit.originalFrom ?? visit.from) === draft.originalFrom && (visit.originalTo ?? visit.to) === draft.originalTo
         ? { ...visit, note: draft.note, disposition: 'preserve', editVersion: edit.version, sourceFingerprint: draft.sourceFingerprint,
           editStartTime: draft.startTime, editEndTime: draft.endTime } : visit);
       continue;
@@ -273,7 +274,7 @@ export function applyVisitEdits(visits: readonly TargetVisit[], events: readonly
     const end = draft.endTime < to ? draft.endTime : to;
     if (end > start && (draft.disposition !== 'ignored' || includeIgnored)) {
       const seconds = (timestampMs(end) - timestampMs(start)) / 1000;
-      result.push({ target: draft.target, title: draft.activityTitle, from: start, to: end,
+      result.push({ sourceDevice: draft.sourceDevice, target: draft.target, title: draft.activityTitle, from: start, to: end,
         originalFrom: draft.originalFrom, originalTo: draft.originalTo, disposition: draft.disposition, note: draft.note,
         editVersion: edit.version, sourceFingerprint: draft.sourceFingerprint,
         editStartTime: draft.startTime, editEndTime: draft.endTime,

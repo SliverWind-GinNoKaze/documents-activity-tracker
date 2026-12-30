@@ -56,13 +56,14 @@ describe('live snapshot / 快照读写', () => {
       {
         version: LIVE_SNAPSHOT_VERSION,
         savedAt: 1000,
-        manual: entry,
+        manual: { ...entry, sessionId: 'active-count-up' },
         countdown: { ...entry, skippedSeconds: 0, plan: { mode: 'down', phases: [{ kind: 'focus', seconds: 600 }] } },
       },
       storage,
     );
 
     const loaded = readLiveSnapshot(storage);
+    expect(loaded?.manual?.sessionId).toBe('active-count-up');
     expect(loaded?.manual?.elapsedMs).toBe(125_000);
     expect(loaded?.manual?.flags).toHaveLength(1);
     expect(loaded?.countdown?.plan?.phases[0]?.seconds).toBe(600);

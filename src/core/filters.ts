@@ -61,6 +61,9 @@ export function shouldTrackFile(filePath: string, settings: PluginSettings): boo
   //  Not a note: never tracked, whatever the rules say. The whitelist matches by folder
   //  prefix, so a canvas sitting inside a whitelisted folder used to pass straight through.
   if (!isMarkdownPath(filePath)) return false;
+  // 内部日志和物化记录自动排除，无需用户维护忽略列表 / Internal sync data is excluded without manual ignore rules.
+  const internal=settings.syncRoot.replace(/\/+$/, '')+'/';
+  if(filePath.startsWith(internal))return false;
 
   //  Tolerate the legacy excludePatterns key. It still exists in real configs (empty
   //  string). The original's `filterPatterns || excludePatterns || ''` fallback is kept
@@ -80,7 +83,7 @@ export function shouldTrackFile(filePath: string, settings: PluginSettings): boo
   const matches = (pattern: string): boolean => {
     try {
       const reMatch = pattern.match(/^\/(.+)\/([gimsuy]*)$/);
-      if (reMatch) return new RegExp(reMatch[1]!, reMatch[2]!).test(filePath);
+      if (reMatch) return new RegExp(reMatch[1], reMatch[2]).test(filePath);
       // a bare name is treated as a folder prefix
       const prefix =
         pattern.indexOf('.') < 0 && !pattern.endsWith('/') ? pattern + '/' : pattern;

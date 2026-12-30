@@ -7,12 +7,13 @@
  *              status bar has room for one tap target, not four label/value pairs.
  *   desktop, icons only — `[reading][state] | [manual][state]`, the type icons carrying their
  *              timer's state so "am I recording" is answerable without reading a number.
- *   desktop, text — the label and the duration, as before.
+ *   desktop, values — a metric icon and its value. Names stay in tooltips and accessible labels.
  *
  * Only the metrics the user actually pinned are computed: the overview figures need a full pass
  * over the event stream, and paying for that every second to render nothing would be waste.
  */
 
+import { frameRefresh } from './frameRefresh';
 import { Platform, setIcon, setTooltip } from 'obsidian';
 
 import { isPluginViewKey } from '../core/activePath';
@@ -20,7 +21,7 @@ import { eventFileRefs } from '../core/migration';
 import { t } from '../core/i18n';
 import type { Logger } from '../core/logger';
 import { manualDayTotalSeconds } from '../core/manualTimeline';
-import { dayAccount, RecordsCache } from '../core/account';
+import { dayAccount } from '../core/account';
 import {
   selectDocumentDisplayState,
   selectLiveSessionState,
@@ -35,7 +36,7 @@ import {
 } from '../core/settings';
 import { activeSelection, type PanelId, type StatusMetricDef } from '../core/statusMetrics';
 import { todayStr } from '../core/time';
-import { buildFileRecords } from '../core/timeline';
+import { accountHistory, manualHistory } from './accountHistory';
 import type { PluginSettings } from '../core/types';
 import type { Clock } from '../services/clock';
 import type { TimerStore } from '../services/TimerStore';
@@ -49,6 +50,13 @@ const REFRESH_MS = 1000;
 /** Icons for the icon-only layout / 图标模式用的图标. */
 const READING_ICON = 'book-open';
 const MANUAL_ICON = 'timer';
+
+// 数值模式也保留图标，名称供悬停和读屏使用 / Keep icons beside values, with names in tooltips and accessible labels.
+const METRIC_ICONS: Record<string, string> = {
+  session: READING_ICON, unfocused: 'eye-off', todayTotal: 'calendar-clock', todayRead: 'book-marked',
+  idleToday: 'moon', rounds: 'repeat', manualToday: MANUAL_ICON, union: 'combine',
+  docTotal: 'files', viewTotal: 'panels-top-left', overlap: 'layers',
+};
 
 export interface StatusBarDeps {
   /** The element Obsidian handed back from `addStatusBarItem()`. */
@@ -72,10 +80,9 @@ const OVERVIEW_METRICS = new Set(['union', 'docTotal', 'viewTotal', 'overlap']);
 type Value = { seconds: number } | { text: string };
 
 /** How the bar is currently drawn. */
-type Mode = 'text' | 'icons' | 'mobile';
+type Mode = 'values' | 'icons' | 'mobile';
 
 export class StatusBarMetrics {
-  private timer: number | null = null;
   private unsubscribe: (() => void) | null = null;
   /** What the DOM was last built for, so a settings change or a platform flip rebuilds it. */
   private renderedSignature = '';
@@ -89,17 +96,14 @@ export class StatusBarMetrics {
   start(): void {
     this.stop();
     this.deps.el.addClass('rtt-statusbar');
-    this.unsubscribe = this.deps.store.subscribe(() => this.refresh());
-    this.timer = window.setInterval(() => this.refresh(), REFRESH_MS);
+    const frame = frameRefresh(this.deps.el, () => this.refresh(), () => REFRESH_MS);
+    const unsubscribe = this.deps.store.subscribe(frame.request);
+    this.unsubscribe = () => { unsubscribe(); frame.cancel(); };
     this.refresh();
   }
 
   /** Stop updating and clear the item. */
   stop(): void {
-    if (this.timer !== null) {
-      window.clearInterval(this.timer);
-      this.timer = null;
-    }
     this.unsubscribe?.();
     this.unsubscribe = null;
     this.closeMenu();
@@ -116,7 +120,7 @@ export class StatusBarMetrics {
         ? 'mobile'
         : settings.statusBarIconsOnly
           ? 'icons'
-          : 'text';
+          : 'values';
 
       const signature = `${mode}|${selected.map((metric) => metric.id).join(',')}`;
 
@@ -153,10 +157,7 @@ export class StatusBarMetrics {
       return;
     }
 
-    if (selected.length === 0) {
-      this.deps.el.createSpan({ cls: 'rtt-statusbar-empty', text: t('statusBarNone') });
-      return;
-    }
+    if (selected.length === 0) return;
 
     if (mode === 'icons') {
       this.buildIcons(selected);
@@ -165,7 +166,7 @@ export class StatusBarMetrics {
 
     for (const metric of selected) {
       const item = this.makeItem(this.deps.el, metric);
-      item.createSpan({ cls: 'rtt-statusbar-label', text: t(metric.labelKey) });
+      setIcon(item.createSpan({ cls: 'rtt-statusbar-type' }), METRIC_ICONS[metric.id] ?? 'activity');
       item.createSpan({ cls: 'rtt-statusbar-value', text: '—' });
     }
   }
@@ -207,8 +208,20 @@ export class StatusBarMetrics {
       if (!first) this.deps.el.createSpan({ cls: 'rtt-statusbar-sep', text: '|' });
       first = false;
 
-      const item = this.makeItem(this.deps.el, metrics[0]!);
+      const item = this.makeItem(this.deps.el, metrics[0]);
       item.addClass('rtt-statusbar-group');
+      const describe = (): void => this.describeGroup(item, metrics);
+      const reset = (): void => {
+        if (item.matches(':hover, :focus')) return;
+        const label = metrics.map(metric => t(metric.labelKey)).join(' · ');
+        setTooltip(item, label);
+        item.setAttribute('aria-label', label);
+      };
+      item.addEventListener('mouseenter', describe);
+      item.addEventListener('focus', describe);
+      item.addEventListener('mouseleave', reset);
+      item.addEventListener('blur', reset);
+      reset();
       setIcon(item.createSpan({ cls: 'rtt-statusbar-type' }), icon);
       // The state icon is appended after the type icon, so it reads as belonging to it.
       item.createSpan({ cls: 'rtt-statusbar-state' });
@@ -218,6 +231,13 @@ export class StatusBarMetrics {
   /** One clickable entry that jumps to its panel. */
   private makeItem(parent: HTMLElement, metric: StatusMetricDef): HTMLElement {
     const item = parent.createDiv({ cls: 'rtt-statusbar-item' });
+    item.setAttribute('role', 'button');
+    item.tabIndex = 0;
+    item.addEventListener('keydown', event => {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      event.preventDefault();
+      if (!event.repeat) item.click();
+    });
     setTooltip(item, `${t(metric.labelKey)} · ${t('statusBarJump')}`);
     item.setAttribute('aria-label', `${t(metric.labelKey)} · ${t('statusBarJump')}`);
     item.addEventListener('click', () => this.deps.openPanel(metric.panel));
@@ -267,6 +287,7 @@ export class StatusBarMetrics {
     }
 
     this.menu = menu;
+    this.paintMobile(selected);
 
     const doc = this.deps.el.ownerDocument;
     const onDown = (event: MouseEvent): void => {
@@ -316,19 +337,17 @@ export class StatusBarMetrics {
   // ==========================================================================
 
   private paint(selected: readonly StatusMetricDef[], mode: Mode): void {
-    const needed = new Set(selected.map((metric) => metric.id));
-    const values = this.computeValues(needed);
-
     if (mode === 'mobile') {
-      this.paintMobile(selected, values);
+      this.paintMobile(selected);
       return;
     }
 
     if (mode === 'icons') {
-      this.paintIcons(selected, values);
+      this.paintIcons(selected);
       return;
     }
 
+    const values = this.computeValues(new Set(selected.map(metric => metric.id)));
     const nodes = this.deps.el.querySelectorAll<HTMLElement>('.rtt-statusbar-value');
     if (nodes.length !== selected.length) {
       this.renderedSignature = '';
@@ -346,10 +365,7 @@ export class StatusBarMetrics {
   }
 
   /** 移动端：图标角标 + 浮层里的数值 / the badge and the menu's values. */
-  private paintMobile(
-    selected: readonly StatusMetricDef[],
-    values: Record<string, Value>,
-  ): void {
+  private paintMobile(selected: readonly StatusMetricDef[]): void {
     const state = this.deps.store.getState();
     const badge = this.deps.el.querySelector<HTMLElement>('.rtt-statusbar-badge');
     if (badge) {
@@ -373,6 +389,7 @@ export class StatusBarMetrics {
 
     const rows = this.menu?.querySelectorAll<HTMLElement>('.rtt-statusbar-menu-value');
     if (!rows) return;
+    const values = this.computeValues(new Set(selected.map(metric => metric.id)));
     selected.forEach((metric, index) => {
       const node = rows[index];
       const value = values[metric.id];
@@ -390,10 +407,7 @@ export class StatusBarMetrics {
    * The reading group carries the document timer's state and the manual group the stopwatch's:
    * the two are independent and each has its own, so one shared icon would mislead.
    */
-  private paintIcons(
-    selected: readonly StatusMetricDef[],
-    values: Record<string, Value>,
-  ): void {
+  private paintIcons(selected: readonly StatusMetricDef[]): void {
     const state = this.deps.store.getState();
     type TState = 'running' | 'paused' | 'idle' | 'unfocused';
     const byGroup: Record<'reading' | 'manual', TState> = {
@@ -427,21 +441,26 @@ export class StatusBarMetrics {
         }
       }
 
-      // The tooltip carries what the icon cannot: which durations are pinned and their values.
-      const summary = metrics
-        .map((metric) => {
-          const value = values[metric.id];
-          if (!value) return t(metric.labelKey);
-          return `${t(metric.labelKey)} ${
-            'text' in value
-              ? value.text
-              : readableDuration(value.seconds, this.deps.settings().timeDisplayMode)
-          }`;
-        })
-        .join(' · ');
-      setTooltip(node, summary);
-      node.setAttribute('aria-label', summary);
+      if (node.matches(':hover, :focus')) this.describeGroup(node, metrics);
     }
+  }
+
+  // 提示可见时才计算该组历史。 / Derive only the requested group's history.
+  private describeGroup(node: HTMLElement, metrics: readonly StatusMetricDef[]): void {
+    const values = this.computeValues(new Set(metrics.map(metric => metric.id)));
+    const summary = metrics
+      .map((metric) => {
+        const value = values[metric.id];
+        if (!value) return t(metric.labelKey);
+        return `${t(metric.labelKey)} ${
+          'text' in value
+            ? value.text
+            : readableDuration(value.seconds, this.deps.settings().timeDisplayMode)
+        }`;
+      })
+      .join(' · ');
+    setTooltip(node, summary);
+    node.setAttribute('aria-label', summary);
   }
 
   /**
@@ -468,7 +487,7 @@ export class StatusBarMetrics {
 
   /** Compute just the requested metrics. */
   /** 账本 records 的缓存 / cache for the account's derived records. */
-  private readonly recordsCache = new RecordsCache();
+
 
   private computeValues(needed: Set<string>): Record<string, Value> {
     const state = this.deps.store.getState();
@@ -495,25 +514,24 @@ export class StatusBarMetrics {
     //  "专注 + 离开 + 暂停"，同一个标签两个数。
     //  Today's three figures come from one account. "Today's total" used to mean "focus (+away)"
     //  here and "focus + away + paused" on the panel — one label, two numbers.
-    if (needed.has('todayTotal') || needed.has('todayRead') || needed.has('idleToday')) {
+    if ([...needed].some(id => OVERVIEW_METRICS.has(id)) || needed.has('todayTotal') || needed.has('todayRead') || needed.has('idleToday')) {
       const policy = attributionPolicy(settings);
       const lives = [...state.files]
         .filter(([, file]) => file.status !== 'idle')
         .map(([filePath, file]) => ({ filePath, state: selectLiveSessionState(state, file) }));
-      const records = this.recordsCache.get(this.deps.history.getRevision(), () =>
-        buildFileRecords(this.deps.history.getEvents(), this.deps.clock.now(), today, {}),
-      );
-
+      const nowMs = this.deps.clock.now();
       const account = dayAccount({
-        records,
-        manual: this.deps.history.getManualSessions(),
-        countdown: this.deps.history.getCountdownSessions(),
+        ...accountHistory(this.deps.history, nowMs, today),
         day: today,
-        nowMs: this.deps.clock.now(),
+        nowMs,
         policy: { ...policy, pluginViews: countsPluginViewsAsReading(settings) },
         live: lives,
       });
 
+      values['union'] = { seconds: account.union };
+      values['docTotal'] = { seconds: account.document };
+      values['viewTotal'] = { seconds: account.view };
+      values['overlap'] = { seconds: account.overlap };
       values['todayTotal'] = { seconds: account.total };
       values['todayRead'] = { seconds: account.reading };
       values['idleToday'] = { seconds: account.idle };
@@ -535,30 +553,8 @@ export class StatusBarMetrics {
 
     if (needed.has('manualToday')) {
       values['manualToday'] = {
-        seconds: manualDayTotalSeconds(this.deps.history.getManualSessions(), today),
+        seconds: manualDayTotalSeconds(manualHistory(this.deps.history), today),
       };
-    }
-
-    const wantsOverview = [...needed].some((id) => OVERVIEW_METRICS.has(id));
-    if (wantsOverview) {
-      const policy = attributionPolicy(settings);
-      const lives = [...state.files]
-        .filter(([, file]) => file.status !== 'idle')
-        .map(([filePath, file]) => ({ filePath, state: selectLiveSessionState(state, file) }));
-      const account = dayAccount({
-        events: this.deps.history.getEvents(),
-        manual: this.deps.history.getManualSessions(),
-        countdown: this.deps.history.getCountdownSessions(),
-        day: today,
-        nowMs: this.deps.clock.now(),
-        policy: { ...policy, pluginViews: countsPluginViewsAsReading(settings) },
-        live: lives,
-      });
-
-      values['union'] = { seconds: account.union };
-      values['docTotal'] = { seconds: account.document };
-      values['viewTotal'] = { seconds: account.view };
-      values['overlap'] = { seconds: account.overlap };
     }
 
     return values;

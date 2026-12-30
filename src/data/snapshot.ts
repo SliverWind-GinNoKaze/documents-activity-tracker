@@ -33,16 +33,16 @@ export interface SnapshotStorage {
   removeItem(key: string): void;
 }
 
-/** the real localStorage, or null. */
-function defaultStorage(): SnapshotStorage | null {
-  try {
-    if (typeof localStorage !== 'undefined') return localStorage;
-  } catch (error) {
-
-    //  Accessing localStorage throws in some privacy modes
-    console.warn('[RTT][snapshot] localStorage 不可用 / unavailable:', error);
-  }
-  return null;
+/** 按库隔离，避免恢复其它库的计时 / Scope recovery state to the current vault. */
+export function vaultStorage(app: Pick<import('obsidian').App, 'loadLocalStorage' | 'saveLocalStorage'>): SnapshotStorage {
+  return {
+    getItem(key) {
+      const value: unknown = app.loadLocalStorage(key);
+      return typeof value === 'string' ? value : null;
+    },
+    setItem: (key, value) => app.saveLocalStorage(key, value),
+    removeItem: key => app.saveLocalStorage(key, null),
+  };
 }
 
 /** Serialise state into a snapshot payload. */
@@ -80,7 +80,7 @@ export function deserializeState(
       const v = value as Partial<TimerFileState>;
       files.set(key, {
         filePath: typeof v.filePath === 'string' ? v.filePath : key,
-        status: (v.status ?? 'idle') as TimerFileState['status'],
+        status: (v.status ?? 'idle'),
         sessionStartTime: v.sessionStartTime ?? null,
         activeSeconds: typeof v.activeSeconds === 'number' ? v.activeSeconds : 0,
         // absent in older snapshots
@@ -124,7 +124,7 @@ export function deserializeState(
 
 export function saveSnapshot(
   state: TimerState,
-  storage: SnapshotStorage | null = defaultStorage(),
+  storage: SnapshotStorage | null = null,
 ): boolean {
   if (!storage) return false;
   try {
@@ -140,7 +140,7 @@ export function saveSnapshot(
 export function loadSnapshot(
   now: number,
   today: string,
-  storage: SnapshotStorage | null = defaultStorage(),
+  storage: SnapshotStorage | null = null,
 ): TimerState | null {
   if (!storage) return null;
   try {
@@ -155,7 +155,7 @@ export function loadSnapshot(
 
 /** Clear the snapshot. */
 export function clearSnapshot(
-  storage: SnapshotStorage | null = defaultStorage(),
+  storage: SnapshotStorage | null = null,
 ): void {
   if (!storage) return;
   try {

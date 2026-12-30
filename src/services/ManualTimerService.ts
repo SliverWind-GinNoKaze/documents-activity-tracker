@@ -31,10 +31,13 @@ export interface ManualTimerServiceDeps {
 }
 
 export class ManualTimerService {
+  private stopping: Promise<ManualSession | null> | null = null;
+
   constructor(private readonly deps: ManualTimerServiceDeps) {}
 
   start(): void {
-    this.deps.store.dispatch({ type: ActionTypes.MANUAL_START });
+    if (this.isActive()) return;
+    this.deps.store.dispatch({ type: ActionTypes.MANUAL_START, payload: { sessionId: this.deps.newId() } });
   }
 
   /** Pause. */
@@ -44,6 +47,7 @@ export class ManualTimerService {
 
   /** Resume. */
   resume(): void {
+    if (this.stopping) return;
     this.deps.store.dispatch({ type: ActionTypes.MANUAL_RESUME });
   }
 
@@ -133,7 +137,11 @@ export class ManualTimerService {
    *
    * the stored session, or null if idle
    */
-  async stop(note: string): Promise<ManualSession | null> {
+  stop(note: string): Promise<ManualSession | null> {
+    return this.stopping ??= this.saveStoppedSession(note).finally(() => { this.stopping = null; });
+  }
+
+  private async saveStoppedSession(note: string): Promise<ManualSession | null> {
     try {
       const state = this.deps.store.getState();
       if (state.manual.status === MANUAL_STATUS.IDLE) return null;
@@ -143,7 +151,7 @@ export class ManualTimerService {
       const durationSeconds = Math.floor(durationMs / 1000);
 
       const session: ManualSession = {
-        id: this.deps.newId(),
+        id: state.manual.sessionId ?? this.deps.newId(),
         startTime: state.manual.startedAt || this.deps.clock.nowFull(),
         endTime: this.deps.clock.nowFull(),
         durationSeconds,
@@ -163,9 +171,11 @@ export class ManualTimerService {
         ],
       };
 
+      // 本机日志提交前保留可恢复的计时状态 / Keep recovery state until the local journal commits.
+      this.pause();
       this.deps.history.appendManualSession(session);
-      this.deps.store.dispatch({ type: ActionTypes.MANUAL_STOP });
       await this.deps.history.flushNow();
+      this.deps.store.dispatch({ type: ActionTypes.MANUAL_STOP });
 
       this.deps.log.info(
         `[RTT][manual] 已保存手动计时 / manual session saved: ${durationSeconds}s`,
@@ -181,6 +191,7 @@ export class ManualTimerService {
    * For when the user realises the timer was started by mistake.
    */
   discard(): void {
+    if (this.stopping) return;
     this.deps.store.dispatch({ type: ActionTypes.MANUAL_STOP });
   }
 }

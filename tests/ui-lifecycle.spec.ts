@@ -28,7 +28,7 @@ function fixture(): { plugin: Harness; prompts: Array<{ onDone(note: string | nu
   const prompts: Array<{ onDone(note: string | null): void }> = [];
   class HostComponent {}
   class HostModal { open(): void { prompts.push(this as unknown as { onDone(note: string | null): void }); } }
-  const host = { Plugin: HostComponent, Modal: HostModal, ItemView: HostComponent, PluginSettingTab: HostComponent, Platform: { isMobile: false }, Notice: class {}, MarkdownView: HostComponent };
+  const host = { Plugin: HostComponent, Modal: HostModal, ItemView: HostComponent, PluginSettingTab: HostComponent, Platform: { isMobile: false }, Notice: class {}, View: HostComponent, MarkdownView: HostComponent };
   const module = { exports: {} };
   new Script(source).runInNewContext({ module, exports: module.exports, require: (name: string): unknown => {
     if (name === 'obsidian') return host;
@@ -106,4 +106,11 @@ it('settings writes finish in order and keep patches from overlapping controls',
   expect(writes).toHaveLength(2);
   expect((writes[1] as { filterPatterns: string }).filterPatterns).toBe('private');
   expect((writes[1] as { idleTimeout: number }).idleTimeout).toBe(15);
+});
+it('storage format updates stay authoritative and a failed settings write restores the previous selection',async()=>{
+ const {plugin}=fixture();plugin.settings={countdownTimerEnabled:true,countdownPromptNote:false,perDeviceSettings:true,storageFormats:['sqlite']};plugin.timerService={onSettingsChange:()=>Promise.resolve()};plugin.refreshSidebar=()=>{};
+ plugin.saveData=()=>Promise.resolve();await plugin.updateSettings({storageFormats:['markdown']});
+ expect(plugin.settings.storageFormats).toEqual(['markdown']);expect(plugin.settings.saveSqlite).toBe(false);expect(plugin.settings.saveMarkdown).toBe(false);
+ plugin.saveData=()=>Promise.reject(new Error('disk full'));let failure='';try{await plugin.updateSettings({storageFormats:['markdown-yaml']});}catch(error){failure=error instanceof Error?error.message:'';}
+ expect(failure).toBe('disk full');expect(plugin.settings.storageFormats).toEqual(['markdown']);
 });

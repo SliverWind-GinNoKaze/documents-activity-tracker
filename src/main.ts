@@ -1,3 +1,8 @@
+import { normalizeStorageFormats } from './core/storageFormats';
+import { LocalKeyValue, LocalDatabaseAdapter, localDatabaseNamespace } from './data/sync/LocalDatabaseAdapter';
+import { SyncCoordinator } from './data/sync/SyncCoordinator';
+import { SyncHistoryStore } from './data/sync/SyncHistoryStore';
+import { createLiveSyncPriority } from './data/sync/liveSyncPriority';
 /**
  * Plugin entry point
  *
@@ -16,6 +21,7 @@ import { mergeSettings } from './core/settings';
 import { createInitialState } from './core/reducer';
 import type { PluginSettings } from './core/types';
 import { ObsidianAdapter } from './data/adapter';
+import { invalidateAccountHistory } from './ui/accountHistory';
 import type { HistoryStore } from './data/historyStore';
 import { SqliteStore, resolveDatabasePath } from './data/SqliteStore';
 import {
@@ -48,11 +54,13 @@ import { ActivitySidebarView, VIEW_TYPE_RTT_SIDEBAR } from './ui/SidebarView';
 import { RecordsModal } from './ui/RecordsModal';
 import { ConfirmModal } from './ui/ConfirmModal';
 import { ManualNoteModal } from './ui/ManualNoteModal';
+import { vaultStorage } from './data/snapshot';
 import { ReadTimeSettingTab } from './ui/SettingsTab';
 import { installBindings, type Binding } from './ui/obsidianBinding';
 import { StatusBarMetrics } from './ui/StatusBar';
 import type { PanelId } from './core/statusMetrics';
 import { t } from './core/i18n';
+import { AccessIndexExporter } from './services/AccessIndexExporter';
 
 /** Fallback display path for the legacy data file when settings.dataFilePath is empty. */
 const DEFAULT_LEGACY_PATH = 'Components/History/readTimeHistory.json';
@@ -63,7 +71,7 @@ export default class ReadTimeTrackerPlugin extends Plugin {
    *
    * Keep this public for compatibility with both older Plugin types and newer hosts.
    */
-  settings!: PluginSettings;
+  override settings!: PluginSettings;
 
   /** debug logging switch */
   private debug = false;
@@ -71,6 +79,7 @@ export default class ReadTimeTrackerPlugin extends Plugin {
   private log: Logger = silentLogger;
 
   private sqlite: SqliteStore | null = null;
+  private synchronizer: SyncCoordinator | null = null;
   private timerStore!: TimerStore;
   private timerService!: TimerService;
   private manualService!: ManualTimerService;
@@ -89,6 +98,7 @@ export default class ReadTimeTrackerPlugin extends Plugin {
    * Read once and kept until the user restores or discards: it is not part of the state tree because
    * "not yet picked up" is itself its state.
    */
+  private readonly snapshots = vaultStorage(this.app);
   private pendingLive: LiveSnapshot | null = null;
 
   /** 快照写入节流 / throttle for snapshot writes. */
@@ -109,6 +119,7 @@ export default class ReadTimeTrackerPlugin extends Plugin {
   private unloading = false;
   private initialization: Promise<void> | null = null;
   private settingsUpdates: Promise<void> = Promise.resolve();
+  private accessIndex: AccessIndexExporter | null = null;
 
   override onload(): Promise<void> {
     this.initialization = this.initialize();
@@ -144,9 +155,10 @@ export default class ReadTimeTrackerPlugin extends Plugin {
     const adapter = new ObsidianAdapter(this);
     const dbPath = resolveDatabasePath(
       this.settings.dataFilePath,
-      this.manifest.dir ?? `${this.app.vault.configDir}/plugins/${this.manifest.id}`,
+      adapter.pluginDir,
     );
-    this.sqlite = new SqliteStore(adapter, dbPath, this.log);
+    const local=new LocalKeyValue(localDatabaseNamespace(this.app.vault.adapter.getResourcePath(''),dbPath));
+    this.sqlite = new SqliteStore(new LocalDatabaseAdapter(adapter,dbPath,local),dbPath,this.log);
 
     //  落盘闸门：改动总是先落浏览器暂存，vault 文件只在这几个时机写。四个开关由用户自己权衡。
     //  The flush gate: every change is buffered in the browser first, and the vault file is written
@@ -186,16 +198,36 @@ export default class ReadTimeTrackerPlugin extends Plugin {
       );
       history = new VolatileHistoryStore();
     }
+    if(history===this.sqlite&&this.sqlite.isReady()){
+      const priority = createLiveSyncPriority(this.app);
+      this.synchronizer=new SyncCoordinator(this.app,this.sqlite,local,()=>({mode:this.settings.journalMode,folder:this.settings.syncRoot,historyEnabled:this.settings.versionHistoryEnabled,markdownEnabled:this.settings.storageFormats.includes('markdown-yaml'),bodyMarkdownEnabled:this.settings.storageFormats.includes('markdown'),sqliteEnabled:this.settings.storageFormats.includes('sqlite'),historyLimit:this.settings.versionHistoryLimit}),()=>this.refreshSidebar(),message=>new Notice('活动记录同步：'+message,10000),{intervalMs:30_000,canPublish:path=>priority.canPublish(path)});
+      try{await this.synchronizer.init();}catch(error){new Notice('同步初始化失败，已停止启动以保留原始数据：'+(error instanceof Error?error.message:'未知错误'),15000);throw error;}history=new SyncHistoryStore(this.sqlite,this.synchronizer);
+      const journal = this.synchronizer;
+      const fileChanged = (path:string):void => {
+        journal.journalChanged(path);
+        if (!path.startsWith(journal.root+'/changes/') && !path.startsWith(journal.root+'/daily/')) priority.noteChanged();
+      };
+      this.registerEvent(this.app.vault.on('create',file=>fileChanged(file.path)));
+      this.registerEvent(this.app.vault.on('modify',file=>fileChanged(file.path)));
+      this.registerEvent(this.app.vault.on('delete',file=>fileChanged(file.path)));
+      this.registerEvent(this.app.vault.on('rename',(file,oldPath)=>{
+        fileChanged(oldPath);
+        fileChanged(file.path);
+      }));
+      this.app.workspace.onLayoutReady(()=>journal.journalChanged(journal.root+'/changes/'));
+    }
     this.history = history;
     if (this.unloading) return;
 
     this.timerService = new TimerService({
+      snapshots: this.snapshots,
       isMobile: Platform.isMobile,
       store: this.timerStore,
       history,
       clock: systemClock,
       log: this.log,
       settings: () => this.settings,
+      recoveryEvents: () => history.getEvents().filter(event => !event.syncDevice || event.syncDevice === this.synchronizer?.deviceId),
       getActivePath: () => this.binding?.getActivePath() ?? null,
       getActiveTitle: () => this.binding?.getActiveTitle() ?? null,
       getOpenPaths: () => this.binding?.getOpenPaths() ?? [],
@@ -213,6 +245,7 @@ export default class ReadTimeTrackerPlugin extends Plugin {
     });
 
     this.countdownService = new CountdownTimerService({
+      continueAfterEnd: () => this.settings.countdownOvertimeEnabled,
       store: this.timerStore,
       history,
       clock: systemClock,
@@ -223,7 +256,17 @@ export default class ReadTimeTrackerPlugin extends Plugin {
     //  重载/崩溃前留下的那一轮：只读出来备着，**不自动恢复** —— 用户得自己决定要不要接上。
     //  A run left behind by a reload or a crash is read but **not** restored automatically: the user
     //  decides whether to pick it up.
-    this.pendingLive = readLiveSnapshot();
+    this.pendingLive = readLiveSnapshot(this.snapshots);
+    if (this.pendingLive) {
+      // 提交后、清快照前退出时，按同一记录 ID 核对 / Reconcile a crash between commit and clearing the snapshot.
+      const { manual, countdown } = this.pendingLive;
+      const manualSessionId = manual?.sessionId;
+      const countdownSessionId = countdown?.sessionId;
+      if (manualSessionId && history.getManualSessions().some(session => session.id === manualSessionId)) delete this.pendingLive.manual;
+      if (countdownSessionId && history.getCountdownSessions().some(session => session.id === countdownSessionId)) delete this.pendingLive.countdown;
+      if (!this.hasPendingLive()) this.pendingLive = null;
+      if (manual !== this.pendingLive?.manual || countdown !== this.pendingLive?.countdown) writeLiveSnapshot(this.pendingLive, this.snapshots);
+    }
     this.timerStore.subscribe(() => this.persistLiveSnapshot());
 
     if (this.pendingLive) {
@@ -236,6 +279,7 @@ export default class ReadTimeTrackerPlugin extends Plugin {
     if (this.unloading) return;
 
     this.binding = installBindings({
+      isInternalPath: path => path.startsWith(this.settings.syncRoot+'/'),
       mobileMultiWindow: () => this.settings.mobileMultiWindow === true,
       app: this.app,
       plugin: this,
@@ -267,6 +311,7 @@ export default class ReadTimeTrackerPlugin extends Plugin {
           saveSetting: (patch) => this.updateSettings(patch),
           excludeTarget: (entry) => this.excludeTarget(entry),
           pluginId: this.manifest.id,
+          sync: () => this.synchronizer,
         }),
     );
 
@@ -289,24 +334,28 @@ export default class ReadTimeTrackerPlugin extends Plugin {
     });
     this.statusBar.start();
 
-    //  定时批量写：按分钟粒度走，间隔随时反映设置的改动，不必重建定时器
-    //  Periodic flush: checked at minute granularity so a change to the interval takes effect at
-    //  once, with no timer rebuild.
-    let minutesSinceFlush = 0;
-    this.registerInterval(
-      window.setInterval(() => {
-        if (this.settings.flushOnInterval !== true) {
-          minutesSinceFlush = 0;
-          return;
+    // 派生最后访问时间，不增加计时或修改笔记 / Export existing reading records without another timer.
+    this.accessIndex = new AccessIndexExporter(this.app, () => this.history.getRecords(), () => this.history.getRevision());
+    let accessWarningShown = false;
+    const exportAccess = (force = false): void => {
+      void this.accessIndex?.export(force).catch(error => {
+        this.log.warn('[RTT] 访问索引更新失败 / Access index export failed:', error);
+        if (!accessWarningShown && !this.unloading) {
+          accessWarningShown = true;
+          new Notice('集中访问记录更新失败 / Access index update failed');
         }
-        minutesSinceFlush += 1;
-        const every = Math.max(1, this.settings.flushIntervalMinutes ?? 5);
-        if (minutesSinceFlush >= every) {
-          minutesSinceFlush = 0;
-          void this.history.flushNow({ trigger: 'interval' });
-        }
-      }, 60_000),
-    );
+      });
+    };
+    const refreshAccessLinks = (file: TFile): void => {
+      if (file.extension === 'md' && !file.path.startsWith(this.settings.syncRoot+'/')) this.accessIndex?.invalidate();
+    };
+    this.registerEvent(this.app.vault.on('rename',file=>{if (file instanceof TFile) refreshAccessLinks(file);}));
+    this.registerEvent(this.app.vault.on('delete',file=>{if (file instanceof TFile) refreshAccessLinks(file);}));
+    this.addCommand({
+      id: 'refresh-access-index',
+      name: '更新集中访问记录 / Refresh access index',
+      callback: () => exportAccess(true),
+    });
 
     //  倒计时跑完最后一段要自己收尾：秒针仍然是墙钟推导的，但"跑完了"这件事得有人每秒问一次。
     //  放在这里而不是侧栏里：侧栏关着的时候倒计时照样要走完并存下来。
@@ -477,15 +526,11 @@ export default class ReadTimeTrackerPlugin extends Plugin {
     //  once the open actually succeeded — otherwise a first attempt that fails because the
     //  layout is not ready yet would never be retried.
     //
-    //  Plain `window.localStorage` rather than `app.loadLocalStorage`, which is @since
-    //  1.8.7 while this plugin declares minAppVersion 1.7.2. The flag is cosmetic — if the
-    //  store is unavailable the worst case is one extra auto-open — so it is not worth
-    //  raising the install floor for.
     this.app.workspace.onLayoutReady(() => {
       if (this.unloading) return;
       const HINT_KEY = 'rtt_sidebar_hint_shown';
       try {
-        if (window.localStorage.getItem(HINT_KEY)) return;
+        if (this.app.loadLocalStorage(HINT_KEY)) return;
       } catch (error) {
         this.log.warn('[RTT] 侧栏首次提示读取失败 / hint read failed:', error);
         return;
@@ -494,7 +539,7 @@ export default class ReadTimeTrackerPlugin extends Plugin {
       void this.activateSidebar().then((opened) => {
         if (!opened) return;
         try {
-          window.localStorage.setItem(HINT_KEY, '1');
+          this.app.saveLocalStorage(HINT_KEY, '1');
         } catch (error) {
           this.log.warn('[RTT] 侧栏首次提示写入失败 / hint write failed:', error);
         }
@@ -509,7 +554,10 @@ export default class ReadTimeTrackerPlugin extends Plugin {
    */
   override onunload(): void {
     this.unloading = true;
+    this.accessIndex?.stop();
+    this.accessIndex = null;
     this.statusBar?.stop();
+    if (this.history) invalidateAccountHistory(this.history);
     this.statusBar = null;
     this.binding?.destroy();
     this.binding = null;
@@ -530,7 +578,7 @@ export default class ReadTimeTrackerPlugin extends Plugin {
       this.log.warn('[RTT] 卸载收尾失败 / unload cleanup failed:', error);
     } finally {
       try {
-        await this.sqlite?.close();
+        try { await this.synchronizer?.stop(); } finally { await this.sqlite?.close(); }
       } catch (error) {
         this.log.warn('[RTT] 关闭存储失败 / storage close failed:', error);
       }
@@ -543,7 +591,7 @@ export default class ReadTimeTrackerPlugin extends Plugin {
 
   private async loadSettings(): Promise<void> {
     try {
-      const local = await this.loadData();
+      const local: unknown = await this.loadData();
       let settings = mergeSettings(local);
 
       //  默认共用一套设置：设置随 vault 走，各设备才用同一套口径读同一批数据。
@@ -595,8 +643,12 @@ export default class ReadTimeTrackerPlugin extends Plugin {
   }
 
   private async applySettings(patch: Partial<PluginSettings>): Promise<void> {
-    this.settings = { ...this.settings, ...patch };
-    await this.saveData(this.settings);
+    const previous=this.settings;
+    const formats=patch.storageFormats?normalizeStorageFormats(patch.storageFormats):undefined;
+    this.settings = { ...this.settings, ...patch, ...(formats?{storageFormats:[...formats],saveMarkdown:formats.includes('markdown-yaml'),saveSqlite:formats.includes('sqlite')}:{}) };
+    try{await this.saveData(this.settings);}catch(error){this.settings=previous;throw error;}
+    if (previous.journalMode !== this.settings.journalMode) this.synchronizer?.modeChanged();
+    else this.synchronizer?.schedule();
 
     //  共用设置时同时写一份到数据旁边，别的设备下次启动就能拿到同一套口径。
     //  When settings are shared, keep the copy beside the data in step, so the other device picks up
@@ -639,6 +691,7 @@ export default class ReadTimeTrackerPlugin extends Plugin {
     //  immediately" comes from. So the binding is re-aligned and the sidebar refreshed unconditionally
     //  here (onActivePathChange early-returns when from === to, so calling it again is safe).
     await this.timerService.onSettingsChange();
+    this.statusBar?.refresh();
     this.refreshSidebar();
   }
 
@@ -743,7 +796,7 @@ export default class ReadTimeTrackerPlugin extends Plugin {
     try {
       const existing = this.app.workspace.getLeavesOfType(VIEW_TYPE_RTT_SIDEBAR);
       if (existing.length > 0) {
-        await this.app.workspace.revealLeaf(existing[0]!);
+        await this.app.workspace.revealLeaf(existing[0]);
         return true;
       }
 
@@ -796,7 +849,7 @@ export default class ReadTimeTrackerPlugin extends Plugin {
     if (this.countdownFinishing?.startTimestamp === completedRun.startTimestamp
       && this.countdownFinishing.plan === completedRun.plan) return;
     this.countdownFinishing = null;
-    if (this.settings.countdownTimerEnabled === false) return;
+    if (this.settings.countdownTimerEnabled === false || this.settings.countdownOvertimeEnabled) return;
     if (!this.countdownService.isComplete()) return;
 
     this.countdownFinishing = completedRun;
@@ -811,7 +864,10 @@ export default class ReadTimeTrackerPlugin extends Plugin {
       void this.countdownService
         .stop(note)
         .then((session) => {
-          if (!session) return;
+          if (!session) {
+            if (!this.unloading) new Notice(t('editSaveFailed'), 5000);
+            return;
+          }
           new Notice(
             t('countdownFinishedNotice').replace(
               '{time}',
@@ -819,9 +875,6 @@ export default class ReadTimeTrackerPlugin extends Plugin {
             ),
             5000,
           );
-        })
-        .finally(() => {
-          if (this.countdownFinishing === completedRun) this.countdownFinishing = null;
         });
     };
 
@@ -856,9 +909,11 @@ export default class ReadTimeTrackerPlugin extends Plugin {
       const active = state.manual.status !== MANUAL_STATUS.IDLE
         || state.countdown.status !== MANUAL_STATUS.IDLE;
       const signature = [
+        state.manual.sessionId,
         state.manual.status,
         state.manual.flags.length,
         state.manual.pauses.length,
+        state.countdown.sessionId,
         state.countdown.status,
         state.countdown.flags.length,
         state.countdown.pauses.length,
@@ -869,7 +924,7 @@ export default class ReadTimeTrackerPlugin extends Plugin {
       //  Idle with nothing pending: nothing to write
       if (!active && !this.hasPendingLive()) {
         if (this.lastLiveSignature !== '') {
-          writeLiveSnapshot(null);
+          writeLiveSnapshot(null, this.snapshots);
           this.lastLiveSignature = '';
         }
         return;
@@ -881,6 +936,7 @@ export default class ReadTimeTrackerPlugin extends Plugin {
 
       const manual: LiveTimerEntry | undefined = state.manual.status !== MANUAL_STATUS.IDLE
         ? {
+            sessionId: state.manual.sessionId,
             startedAt: state.manual.startedAt,
             elapsedMs: selectManualElapsedMs(state, now),
             pausedMs: state.manual.pausedMs,
@@ -892,6 +948,7 @@ export default class ReadTimeTrackerPlugin extends Plugin {
 
       const countdown = state.countdown.status !== MANUAL_STATUS.IDLE && state.countdown.plan
         ? {
+            sessionId: state.countdown.sessionId,
             startedAt: state.countdown.startedAt,
             elapsedMs: selectCountdownElapsedMs(state, now),
             pausedMs: state.countdown.pausedMs,
@@ -908,7 +965,7 @@ export default class ReadTimeTrackerPlugin extends Plugin {
         savedAt: now,
         ...(manual ? { manual } : {}),
         ...(countdown ? { countdown } : {}),
-      });
+      }, this.snapshots);
     } catch (error) {
       this.log.warn('[RTT] 临时快照写入失败 / snapshot write failed:', error);
     }
@@ -943,6 +1000,7 @@ export default class ReadTimeTrackerPlugin extends Plugin {
           payload: {
             startTimestamp: now - Math.round(entry.elapsedMs) - entry.pausedMs,
             startedAt: entry.startedAt,
+            sessionId: entry.sessionId ?? this.newSessionId(),
             pausedMs: entry.pausedMs,
             pauses: entry.pauses,
             flags: entry.flags,
@@ -957,6 +1015,7 @@ export default class ReadTimeTrackerPlugin extends Plugin {
           payload: {
             startTimestamp: now - Math.round(entry.elapsedMs) - entry.pausedMs,
             startedAt: entry.startedAt,
+            sessionId: entry.sessionId ?? this.newSessionId(),
             pausedMs: entry.pausedMs,
             pauses: entry.pauses,
             flags: entry.flags,
@@ -986,7 +1045,7 @@ export default class ReadTimeTrackerPlugin extends Plugin {
   /** 丢弃待恢复的计时 / drop the pending runs. */
   private discardPendingLive(): void {
     this.pendingLive = null;
-    writeLiveSnapshot(null);
+    writeLiveSnapshot(null, this.snapshots);
     this.lastLiveSignature = '';
     this.refreshSidebar();
   }
@@ -1011,7 +1070,8 @@ export default class ReadTimeTrackerPlugin extends Plugin {
       if (this.countdownService.isActive()) {
         this.countdownService.pause();
       }
-      await this.history.flushNow({ force: true });
+      if (this.synchronizer) await this.synchronizer.flush();
+      else await this.history.flushNow({ force: true });
       this.refreshSidebar();
       new Notice(t('recordsSaved'), 3000);
       this.log.info('[RTT] 手动保存记录 / manual save completed');

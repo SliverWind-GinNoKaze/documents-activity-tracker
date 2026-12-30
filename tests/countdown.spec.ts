@@ -1,3 +1,4 @@
+import { selectCountdownOvertimeSeconds } from '../src/core/selectors';
 /**
  * Countdown modes / 倒计时
  *
@@ -146,6 +147,7 @@ function setup(overrides: Partial<PluginSettings> = {}) {
     clock,
     log: logger,
     newId: () => `cd-${++idCounter}`,
+    continueAfterEnd: () => overrides.countdownOvertimeEnabled === true,
   });
 
   return { clock, logger, store, history, countdown, overrides };
@@ -455,5 +457,29 @@ describe('computeCountdownFlowState / 方案流程图进度与时间端点', () 
 
     const saved = await countdown.stop('');
     expect(saved?.flags[0]?.atMs).toBe(1540);
+  });
+});
+
+describe('overtime continuation / 超时续计', () => {
+  it('counts overtime but freezes during a pause, saving real duration and late flags', async () => {
+    const { countdown, clock, store } = setup({ countdownOvertimeEnabled: true });
+    countdown.start({ mode: 'down', phases: [{kind: 'focus', seconds: 60}] });
+    clock.advanceSeconds(80); countdown.flag('超时标记'); countdown.pause();
+    expect(selectCountdownOvertimeSeconds(store.getState(), clock.now(), true)).toBe(20);
+    clock.advanceSeconds(40);
+    expect(selectCountdownOvertimeSeconds(store.getState(), clock.now(), true)).toBe(20);
+    countdown.resume(); clock.advanceSeconds(10);
+    const session = await countdown.stop('manual');
+    expect(session?.durationSeconds).toBe(90);
+    expect(session?.flags[0]?.label).toBe('超时标记');
+    expect(session?.endTime).toBe('2026-09-15 10:02:10');
+  });
+  it('skip offsets affect the deadline, not the saved real elapsed time', async () => {
+    const { countdown, clock, store } = setup({ countdownOvertimeEnabled: true });
+    countdown.start({ mode: 'interval', phases: [{kind: 'segment', seconds:30},{kind:'segment',seconds:30}] });
+    clock.advanceSeconds(10); countdown.skipPhase(); clock.advanceSeconds(40);
+    expect(selectCountdownOvertimeSeconds(store.getState(),clock.now(),true)).toBe(10);
+    expect(selectCountdownOvertimeSeconds(store.getState(),clock.now(),false)).toBeNull();
+    expect((await countdown.stop(''))?.durationSeconds).toBe(50);
   });
 });

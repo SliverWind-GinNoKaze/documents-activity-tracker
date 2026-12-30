@@ -1,3 +1,4 @@
+import './helpers/browser-timers';
 /**
  * SQLite store tests
  *
@@ -541,4 +542,39 @@ it('failed event replacement rolls back the original log', async () => {
   expect(() => store.replaceEvents([{ ...original, time: undefined } as unknown as TimelineEvent])).toThrow();
   expect(store.getEvents()).toEqual([original]);
   await store.close();
+});
+
+describe('SQLite 追加快照 / buffered event snapshots', () => {
+  it('合并连续追加，保留旧快照、更正和同秒顺序 / preserves snapshots, edits and tie order', async () => {
+    const store = new SqliteStore(makeAdapter(), DB_PATH, silentLogger);
+    await store.init();
+    try {
+      const start = (file: string, time: string): TimelineEvent =>
+        ({ type: 'start', state: 'tracking', file, time: '2026-09-07 ' + time });
+      const first = start('a.md', '08:00:00');
+      const second = start('b.md', '08:10:00');
+      const third = start('c.md', '08:10:00');
+      const earlier = start('d.md', '08:05:00');
+      store.appendEvents([first]);
+      const before = store.getEvents();
+      store.appendEvents([second]);
+      store.appendEvents([third]);
+      store.appendEvents([earlier]);
+      // 连续写入不复制已发布的完整数组。 / Writes leave the published array untouched until the next read.
+      expect(store['eventsCache']?.history).toBe(before);
+      expect(store['eventsCache']?.pending).toHaveLength(3);
+      const next = store.getEvents();
+      expect(before).toEqual([first]);
+      expect(next).toEqual([first, earlier, second, third]);
+      expect(next[0]).toBe(before[0]);
+      expect(next.recordEdits).toBe(before.recordEdits);
+      expect(store.getEvents()).toBe(next);
+      store.appendEvents([start('e.md', '08:30:00')]);
+      store.replaceEvents([first]);
+      expect(store.getEvents()).toEqual([first]);
+      expect(next).toHaveLength(4);
+    } finally {
+      await store.close();
+    }
+  });
 });

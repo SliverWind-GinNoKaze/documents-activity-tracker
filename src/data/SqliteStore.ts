@@ -1,3 +1,5 @@
+import type { LedgerTable } from '../core/syncLedger';
+import type { SyncHistoryState } from './sync/historyState';
 /**
  * SQLite persistence layer
  *
@@ -79,6 +81,7 @@ export const SQL_WASM_FILE = 'sql-wasm.wasm';
 export const DEFAULT_DB_NAME = 'data.sqlite';
 
 const FLUSH_DELAY_MS = 1000;
+const EVENT_CACHE_IDLE_MS = 60_000;
 
 /** The outcome of initialising the store. */
 export interface SqliteInitResult {
@@ -119,10 +122,31 @@ export class SqliteStore implements HistoryStore {
 
   /** whether there are unsaved changes */
   private dirty = false;
+  private journalCheckpoints = false;
+  useJournalCheckpoints():void {
+    this.journalCheckpoints = true;
+    if(this.flushTimer !== null) window.clearTimeout(this.flushTimer);
+    this.flushTimer = null;
+  }
+  hasUncheckpointedChanges():boolean { return this.dirty; }
+  loadedLocalDatabase():boolean { return this.adapter.loadedLocalDatabase === true; }
+  async saveJournalCheckpoint(
+    writeProjection?:(bytes:ArrayBuffer)=>Promise<void>,
+    writeLocal?:(bytes:ArrayBuffer)=>Promise<void>,
+  ):Promise<void> {
+    const version = this.mutationVersion;
+    const bytes = this.exportBinary();
+    if (this.dirty) {
+      if (writeLocal) await writeLocal(bytes);
+      else await this.adapter.writeBinary(this.dbPath,bytes);
+      this.dirty = version !== this.mutationVersion;
+    }
+    if (writeProjection) await writeProjection(bytes);
+  }
   /** 每次内存写入递增，防止异步落盘清掉期间的新改动 / protects changes made during asynchronous I/O. */
   private mutationVersion = 0;
   /** the coalescing flush timer */
-  private flushTimer: ReturnType<typeof setTimeout> | null = null;
+  private flushTimer: number | null = null;
   /** serialises flushes so two exports cannot interleave */
   private flushChain: Promise<void> = Promise.resolve();
   /** whether a flush failure was already reported */
@@ -197,7 +221,7 @@ export class SqliteStore implements HistoryStore {
 
     //  The bundled types omit `wasmBinary`, but the Emscripten runtime honours it — and it
     //  is what lets us avoid fetch entirely.
-    this.SQL = await initSqlJs({ wasmBinary } as never);
+    this.SQL = await initSqlJs({ wasmBinary });
 
     //  暂存里那份比 vault 文件新：它是上一次被推迟的落盘，文件还没跟上。崩溃之后靠它续上，
     //  而不是把 vault 文件里那份旧的当成真相。
@@ -223,7 +247,7 @@ export class SqliteStore implements HistoryStore {
     //  暂存**并进**文件里读到的那份，而不是整份替换：替换会把另一台设备在这段时间写进文件的数据抹掉。
     //  The buffer is **merged into** what the file held, never substituted for it: substituting would
     //  erase whatever the other device wrote into the file in the meantime.
-    const buffered = await this.pending.read();
+    const buffered = this.adapter.localOnly && this.adapter.loadedLocalDatabase ? null : await this.pending.read();
     if (buffered && buffered.bytes.byteLength > 0) {
       //  合并失败时保留唯一的暂存；只有文件确实写成后才清除 / preserve recovery data until a successful file write.
       this.mergeSnapshot(new Uint8Array(buffered.bytes), true);
@@ -249,7 +273,8 @@ export class SqliteStore implements HistoryStore {
 
   /** Flush and close. */
   async close(): Promise<void> {
-    await this.flushNow({ trigger: 'quit' });
+    if (!this.journalCheckpoints) await this.flushNow({ trigger: 'quit' });
+    this.releaseEventCache();
     this.db?.close();
     this.db = null;
     this.SQL = null;
@@ -259,24 +284,68 @@ export class SqliteStore implements HistoryStore {
   // Reads
   //  ==========================================================================
 
+  private eventsCache: {
+    revision: number;
+    history: EventHistory;
+    pending: TimelineEvent[];
+    outOfOrder: boolean;
+  } | null = null;
+  private recordEditsCache: { revision: number; edits: RecordEdit[] } | null = null;
+  private cacheLastRead = 0;
+  private cacheTimer:number|null = null;
+
+  /** 空闲时释放已解码历史；持久日志和 SQLite 数据仍可重新读取 / Release decoded rows after idle without discarding history. */
+  private releaseEventCache():void {
+    if (this.cacheTimer) window.clearTimeout(this.cacheTimer);
+    this.cacheTimer = null;
+    this.eventsCache = null;
+    this.recordEditsCache = null;
+  }
+  private planCacheExpiry(wait:number):void {
+    this.cacheTimer = window.setTimeout(()=>{
+      const remaining = EVENT_CACHE_IDLE_MS-(Date.now()-this.cacheLastRead);
+      if (remaining > 0) this.planCacheExpiry(remaining);
+      else this.releaseEventCache();
+    },wait);
+  }
+
   getEvents(): EventHistory {
-    return eventHistory(this.queryAll<EventRow>(SQL_SELECT_EVENTS).map(rowToEvent), this.getRecordEdits());
+    this.cacheLastRead = Date.now();
+    if (!this.cacheTimer) this.planCacheExpiry(EVENT_CACHE_IDLE_MS);
+    const cached = this.eventsCache;
+    if (cached?.revision === this.revision) {
+      // 一批追加仅在读取时合并一次，保留旧快照和不可变更正。 / Materialize once per read, preserving prior snapshots and immutable edits.
+      if (cached.pending.length) {
+        const next = cached.history.concat(cached.pending);
+        if (cached.outOfOrder) next.sort((a,b) => a.time < b.time ? -1 : a.time > b.time ? 1 : 0);
+        cached.history = Object.defineProperty(next, 'recordEdits', { value: cached.history.recordEdits });
+        cached.pending = [];
+        cached.outOfOrder = false;
+      }
+      return cached.history;
+    }
+    const history = eventHistory(this.queryAll<EventRow>(SQL_SELECT_EVENTS).map(rowToEvent),this.getRecordEdits());
+    this.eventsCache = { revision: this.revision, history, pending: [], outOfOrder: false };
+    return history;
   }
 
   getRecordEdits(): RecordEdit[] {
-    return this.queryAll<{ payload: string }>('SELECT payload FROM record_edits ORDER BY version, updated_at, edit_id').map(row => parseRecordEdit(row.payload));
+    if (this.recordEditsCache?.revision === this.revision) return this.recordEditsCache.edits.slice();
+    const edits = this.queryAll<{ payload: string }>('SELECT payload FROM record_edits ORDER BY version, updated_at, edit_id').map(row => parseRecordEdit(row.payload));
+    this.recordEditsCache = { revision: this.revision, edits };
+    return edits.slice();
   }
 
   async commitRecordEdit(edit: RecordEdit): Promise<void> {
     // 先发现其它设备的修改，再核对草稿版本 / detect remote changes before accepting a draft.
-    await this.reconcileWithDisk(true);
+    if(!this.adapter.localOnly)await this.reconcileWithDisk(true);
     let sourceFingerprint: string | undefined;
     if (edit.kind === 'manual' || edit.kind === 'countdown') {
       const session = (edit.kind === 'manual' ? this.getManualSessions() : this.getCountdownSessions()).find(saved => saved.id === edit.session.id);
       sourceFingerprint = session ? sessionFingerprint(session) : undefined;
     } else {
-      const visit = buildVisits([...this.getEvents()], edit.visit.originalFrom, edit.visit.originalTo, true).find(saved => saved.target === edit.visit.target);
-      sourceFingerprint = visit ? visitSourceFingerprint(this.getEvents(), edit.visit.target, edit.visit.originalFrom, edit.visit.originalTo) : undefined;
+      const visit = buildVisits([...this.getEvents()], edit.visit.originalFrom, edit.visit.originalTo, true).find(saved => saved.target === edit.visit.target && saved.sourceDevice === edit.visit.sourceDevice);
+      sourceFingerprint = visit ? visitSourceFingerprint(this.getEvents(), edit.visit.target, edit.visit.originalFrom, edit.visit.originalTo, edit.visit.sourceDevice) : undefined;
     }
     assertEditCurrent(edit, this.getRecordEdits(), sourceFingerprint);
     const db = this.requireDb();
@@ -291,6 +360,7 @@ export class SqliteStore implements HistoryStore {
     }
     this.revision++;
     this.markDirty();
+    if (this.journalCheckpoints) return;
     try {
       await this.flushNow({ force: true, throwOnError: true });
     } catch (error) {
@@ -324,6 +394,10 @@ export class SqliteStore implements HistoryStore {
   /** one record entry, or null. */
   getRecord(filePath: string): RecordEntry | null {
     if (this.getRecordEdits().some(edit => (edit.kind === 'document' || edit.kind === 'view') && edit.visit.target === filePath)) return this.getRecords()[filePath] ?? null;
+    return this.getRawRecord(filePath);
+  }
+
+  getRawRecord(filePath:string):RecordEntry|null {
     const row = this.queryOne<RecordRow>(
       'SELECT * FROM records WHERE file_path = ?',
       [filePath],
@@ -357,6 +431,17 @@ export class SqliteStore implements HistoryStore {
   appendEvents(events: readonly TimelineEvent[]): void {
     if (events.length === 0) return;
     this.insertEvents(events);
+    const cached = this.eventsCache;
+    if (cached?.revision === this.revision) {
+      // 同秒事件保持插入顺序，跨批次检查乱序。 / Keep insertion order on ties and detect disorder across batches.
+      let last = cached.pending[cached.pending.length - 1]?.time ?? cached.history[cached.history.length - 1]?.time ?? '';
+      for (const event of events) {
+        if (event.time < last) cached.outOfOrder = true;
+        cached.pending.push(event);
+        last = event.time;
+      }
+      cached.revision++;
+    }
     this.revision++;
     this.markDirty();
   }
@@ -576,13 +661,45 @@ export class SqliteStore implements HistoryStore {
   // Persistence
   //  ==========================================================================
 
+  /** 仅物化已合并的行集合，事务失败回滚 / Materialize the merged row set atomically. */
+  getMutationVersion():number { return this.mutationVersion; }
+  snapshotState():SyncHistoryState { const records: Record<string,RecordEntry> = Object.create(null) as Record<string,RecordEntry>;
+    for (const row of this.queryAll<RecordRow>(SQL_SELECT_RECORDS)) { const [key,value]=rowToRecord(row); records[key]=value; }
+    return { events:this.queryAll<EventRow>(SQL_SELECT_EVENTS).map(rowToEvent),records,manual:this.queryAll<ManualSessionRow>(SQL_SELECT_MANUAL).map(rowToManualSession),countdown:this.queryAll<CountdownSessionRow>(SQL_SELECT_COUNTDOWN).map(rowToCountdownSession),edits:this.getRecordEdits() }; }
+  exportBinary():ArrayBuffer { const bytes=this.requireDb().export();return bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength) as ArrayBuffer; }
+  decodeSnapshot(bytes:ArrayBuffer):SyncHistoryState {
+    if(!this.SQL)throw new Error('SQLite 尚未初始化');const database=new this.SQL.Database(new Uint8Array(bytes));
+    try {
+      const rows=<T>(table:string):T[]=>{if(!SqliteStore.hasTable(database,table))return [];const query=database.prepare('SELECT * FROM '+table),result:T[]=[];try{while(query.step())result.push(query.getAsObject() as T);}finally{query.free();}return result;};
+      const records:Record<string,RecordEntry>=Object.create(null) as Record<string,RecordEntry>;
+      for(const row of rows<RecordRow>('records')){const [key,value]=rowToRecord(row);records[key]=value;}
+      return {events:rows<EventRow>('events').map(rowToEvent),records,manual:rows<ManualSessionRow>('manual_sessions').map(rowToManualSession),countdown:rows<CountdownSessionRow>('countdown_sessions').map(rowToCountdownSession),edits:rows<{payload:string}>('record_edits').map(row=>parseRecordEdit(row.payload))};
+    }finally{database.close();}
+  }
+  applySynchronizedState(state:SyncHistoryState,tables?:ReadonlySet<LedgerTable>):void {
+    const db=this.requireDb();db.run('BEGIN TRANSACTION');
+    try {
+      const replace = (table:LedgerTable,sqlTable:string):boolean => {
+        const changed = !tables || tables.has(table) || (table === 'edit' && tables.has('editArchive'));
+        if (changed) db.run('DELETE FROM '+sqlTable);
+        return changed;
+      };
+      if (replace('event','events')) this.insertEvents(state.events,false);
+      if (replace('record','records')) for(const [path,record] of Object.entries(state.records)){const row=recordToRow(path,record);db.run('INSERT INTO records VALUES (?,?,?,?,?)',[row.file_path,row.file_name,row.total_read_time,row.unfocused_read_time,row.last_read_at]);}
+      if (replace('manual','manual_sessions')) for(const session of state.manual){const row=manualSessionToRow(session);db.run('INSERT INTO manual_sessions (id,start_time,end_time,duration_seconds,duration_ms,note,flags,pauses) VALUES (?,?,?,?,?,?,?,?)',[row.id,row.start_time,row.end_time,row.duration_seconds,row.duration_ms??row.duration_seconds*1000,row.note,row.flags??'[]',row.pauses??'[]']);}
+      if (replace('countdown','countdown_sessions')) for(const session of state.countdown){const row=countdownSessionToRow(session);db.run('INSERT INTO countdown_sessions (id,mode,start_time,end_time,planned_seconds,duration_seconds,duration_ms,completed,note,flags,pauses,phases) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',[row.id,row.mode,row.start_time,row.end_time,row.planned_seconds,row.duration_seconds,row.duration_ms??row.duration_seconds*1000,row.completed,row.note,row.flags??'[]',row.pauses??'[]',row.phases??'[]']);}
+      if (replace('edit','record_edits')) for(const edit of state.edits)db.run('INSERT INTO record_edits VALUES (?,?,?,?,?)',[edit.editId,edit.recordKey,edit.version,edit.updatedAt,JSON.stringify(edit)]);
+      db.run('COMMIT');this.revision++;this.markDirty();
+    }catch(error){db.run('ROLLBACK');throw error instanceof Error?error:new Error('合并数据库失败');}
+  }
+
   /** Mark dirty and schedule a coalesced flush. */
   private markDirty(): void {
     this.mutationVersion++;
     this.dirty = true;
-    if (this.flushTimer !== null) return;
+    if (this.journalCheckpoints || this.flushTimer !== null) return;
 
-    this.flushTimer = setTimeout(() => {
+    this.flushTimer = window.setTimeout(() => {
       this.flushTimer = null;
       void this.flushNow();
     }, FLUSH_DELAY_MS);
@@ -598,7 +715,7 @@ export class SqliteStore implements HistoryStore {
   private static hashBytes(bytes: Uint8Array): number {
     let hash = 0x811c9dc5;
     for (let i = 0; i < bytes.length; i++) {
-      hash ^= bytes[i]!;
+      hash ^= bytes[i];
       hash = Math.imul(hash, 0x01000193) >>> 0;
     }
     return hash;
@@ -632,15 +749,8 @@ export class SqliteStore implements HistoryStore {
       return;
     }
 
-    const keyOf = (
-      time: unknown,
-      type: unknown,
-      file: unknown,
-      from: unknown,
-      to: unknown,
-      state: unknown,
-    ): string =>
-      `${String(time)}|${String(type)}|${file === null ? `${String(from ?? '')}>${String(to ?? '')}` : String(file)}|${String(state ?? '')}`;
+    // 保留字段边界，路径中的分隔符不能造成误去重 / Keep delimiters inside paths distinct.
+    const keyOf = (...fields: unknown[]): string => JSON.stringify(fields);
 
     let added = 0;
     this.db.run('BEGIN TRANSACTION');
@@ -840,7 +950,7 @@ export class SqliteStore implements HistoryStore {
    */
   async flushNow(options: { force?: boolean; trigger?: FlushTrigger; throwOnError?: boolean } = {}): Promise<void> {
     if (this.flushTimer !== null) {
-      clearTimeout(this.flushTimer);
+      window.clearTimeout(this.flushTimer);
       this.flushTimer = null;
     }
 
@@ -851,7 +961,7 @@ export class SqliteStore implements HistoryStore {
     //  force 用于退出、手动保存、首次建库这些必须落盘的时刻
     //  force is for the moments that must reach the file: quitting, the manual save, creating a
     //  brand-new database.
-    const allowed = options.force === true || this.gate(options.trigger ?? null);
+    const allowed = this.adapter.localOnly === true || options.force === true || this.gate(options.trigger ?? null);
 
     const pending = this.flushChain.then(async () => {
 
@@ -894,7 +1004,7 @@ export class SqliteStore implements HistoryStore {
 
           //  写之前先和磁盘对账：对方写过就先把它并进来，避免相互覆盖
           //  Reconcile first: if the other device wrote, merge its snapshot in rather than covering it
-          await this.reconcileWithDisk(options.throwOnError === true);
+          if(!this.adapter.localOnly)await this.reconcileWithDisk(options.throwOnError === true);
 
           const finalBytes = this.db.export();
           storedVersion = this.mutationVersion;
@@ -1135,7 +1245,7 @@ export class SqliteStore implements HistoryStore {
   /** Run a query returning at most one row. */
   private queryOne<T>(sql: string, params: unknown[] = []): T | null {
     const rows = this.queryAll<T>(sql, params);
-    return rows.length > 0 ? rows[0]! : null;
+    return rows.length > 0 ? rows[0] : null;
   }
 
   /** Count rows. */

@@ -1,9 +1,9 @@
 {
   "id": "documents-activity-tracker",
   "name": "Documents Activity Tracker",
-  "version": "1.9.1",
+  "version": "1.11.1",
   "minAppVersion": "1.15.0",
-  "description": "跟踪每个文档的阅读时长（区分窗口内/脱离窗口/空闲），并提供相互独立的手动正计时与倒计时；侧栏统一查看，数据存于 SQLite。",
+  "description": "追踪文档活动，提供独立正计时与倒计时；支持 Markdown 正文、Markdown + YAML 与 SQLite 多选保存、合并同步和版本恢复.",
   "author": "PrimeCore",
   "isDesktopOnly": false
 }

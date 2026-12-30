@@ -94,7 +94,7 @@ export function documentIntervals(
     for (const session of readTimeLine) {
       const times = Object.keys(session).sort();
       for (let i = 0; i < times.length - 1; i++) {
-        const state = session[times[i]!];
+        const state = session[times[i]];
 
         //  Reading totals exclude pauses; the overview includes them by default
         if (!options.includePaused && state === 'pausing') continue;
@@ -110,8 +110,8 @@ export function documentIntervals(
           if (!parsed.has(time)) parsed.set(time, toAbsoluteMinutes(time));
           return parsed.get(time) ?? null;
         };
-        const startAbs = readAbs(times[i]!);
-        const endAbs = readAbs(times[i + 1]!);
+        const startAbs = readAbs(times[i]);
+        const endAbs = readAbs(times[i + 1]);
         if (startAbs === null || endAbs === null || endAbs <= startAbs) continue;
 
         const channel: OverviewChannel = state === 'tracking' ? 'focus'
@@ -156,8 +156,8 @@ export function mergeIntervals(
   const out: MergedInterval[] = [];
 
   for (let i = 0; i < points.length - 1; i++) {
-    const start = points[i]!;
-    const end = points[i + 1]!;
+    const start = points[i];
+    const end = points[i + 1];
     if (end <= start) continue;
 
     const sources = new Set<OverviewSource>();
@@ -279,13 +279,13 @@ export function buildOverviewRows(
       const sliceEnd = Math.min(interval.endAbs, hourEndAbs);
 
       const durationMinutes = sliceEnd - cursor;
-      rows[hour]!.segments.push({
+      rows[hour].segments.push({
         startMinute: cursor - (dayMinutes + hour * 60),
         durationMinutes: Math.max(1 / 60, durationMinutes),
         sources: interval.sources,
         clipped: durationMinutes < interval.endAbs - interval.startAbs - 1e-9,
       });
-      rows[hour]!.totalMinutes += durationMinutes;
+      rows[hour].totalMinutes += durationMinutes;
 
       cursor = sliceEnd;
     }

@@ -3,7 +3,7 @@ import type { App, Plugin } from 'obsidian';
 import { CapturingLogger } from './helpers/fake-clock';
 import type { TimerService } from '../src/services/TimerService';
 
-mock.module('obsidian', () => ({ Platform: { isMobile: true }, MarkdownView: class {} }));
+mock.module('obsidian', () => ({ Platform: { isMobile: true }, View: class {}, FileView: class {}, MarkdownView: class {} }));
 const { installBindings } = await import('../src/ui/obsidianBinding');
 
 /** Real binding handlers run against a controllable WebView/native lifecycle. */
@@ -29,12 +29,12 @@ function bindingFixture(multiWindow = false) {
     } } },
   };
   const oldWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
-  const oldDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const oldDocument = Object.getOwnPropertyDescriptor(globalThis, 'activeDocument');
   Object.defineProperty(globalThis, 'window', { value: win, configurable: true });
-  Object.defineProperty(globalThis, 'document', { value: web, configurable: true });
+  Object.defineProperty(globalThis, 'activeDocument', { value: web, configurable: true });
   const workspace = {
     on: () => ({}), offref: () => {}, onLayoutReady: (handler: () => void) => handler(),
-    activeLeaf: null, getMostRecentLeaf: () => null, iterateAllLeaves: () => {},
+    getActiveViewOfType: () => null, getMostRecentLeaf: () => null, iterateAllLeaves: () => {},
   };
   const plugin = {
     registerDomEvent: (target: unknown, name: string, handler: () => void) => {
@@ -61,8 +61,8 @@ function bindingFixture(multiWindow = false) {
       await Promise.resolve();
       if (oldWindow) Object.defineProperty(globalThis, 'window', oldWindow);
       else Reflect.deleteProperty(globalThis, 'window');
-      if (oldDocument) Object.defineProperty(globalThis, 'document', oldDocument);
-      else Reflect.deleteProperty(globalThis, 'document');
+      if (oldDocument) Object.defineProperty(globalThis, 'activeDocument', oldDocument);
+      else Reflect.deleteProperty(globalThis, 'activeDocument');
       expect(removed).toBe(3);
     },
   };

@@ -47,10 +47,8 @@ export function renderOverviewTracks(
   //  Row height follows the number of visible sources: a hidden track must not keep reserving space.
   wrap.setCssProps({ '--rtt-visible-tracks': String(Math.max(1, visible.length)) });
   renderHeatmapAxis(wrap);
-  const start = 0;
-  const end = 23;
   const base = toAbsoluteMinutes(day + ' 00:00:00')!;
-  for (let hour = start; hour <= end; hour++) {
+  for (const hour of [...new Set(hours)].sort((a,b)=>a-b)) {
     const row = wrap.createDiv({ cls: 'rtt-hm-row rtt-overview-hour' });
     row.dataset.rttHour = String(hour);
     row.createDiv({ cls: 'rtt-hm-hlabel', text: String(hour).padStart(2, '0') });

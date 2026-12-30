@@ -20,7 +20,7 @@ import { renderTimelineList } from './timelineList';
  *
  */
 
-import { Modal, Notice, Setting, setIcon, setTooltip, type App } from 'obsidian';
+import { Modal, Notice, setIcon, setTooltip, type App } from 'obsidian';
 import type { TimerService } from '../services/TimerService';
 
 import { t } from '../core/i18n';
@@ -340,7 +340,7 @@ export class RecordsModal extends Modal {
 
         //  A non-breaking space: an ordinary space collapses at a span boundary and glues
 
-        stats.createSpan({ cls: 'rtt-item-session-label', text: `${t('tabUnfocused')} ` });
+        stats.createSpan({ cls: 'rtt-item-session-label', text: `${t('tabUnfocused')}\u00a0` });
         const out = stats.createSpan({ cls: 'rtt-item-session-val rtt-dur' });
         appendDurationParts(out, formatReadTimeParts(record.unfocusedReadTime, mode));
       }
@@ -438,7 +438,7 @@ export class RecordsModal extends Modal {
       const match = raw.match(/^lucide-?([A-Z][A-Za-z0-9]*)$/);
       if (!match) return null;
 
-      return match[1]!
+      return match[1]
         .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
         .toLowerCase();
     } catch (error) {
